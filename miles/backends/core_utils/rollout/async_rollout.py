@@ -81,6 +81,7 @@ class ManagedFullyAsyncRolloutFn(FullyAsyncRolloutFn):
         self._completed_put_started = None
         self._draining_groups: list[Any] | None = None
         self._reserved_groups: list[Any] | None = None
+        self._reserved_queue_wait_seconds = 0.0
         self._reservation_task: asyncio.Task[Any] | None = None
         self._interrupted_groups: list[int] = []
         self._publication_paused = False
@@ -120,7 +121,11 @@ class ManagedFullyAsyncRolloutFn(FullyAsyncRolloutFn):
             result = await super().__call__(input)
             # A partial dequeue is not consumed training data. Commit the entire
             # batch only after the upstream drain and filtering complete.
-            if not reserved:
+            if reserved:
+                self._reserved_queue_wait_seconds = float(
+                    (result.metrics or {}).get("rollout/fully_async/completed_queue/consumer_wait_seconds", 0.0)
+                )
+            else:
                 self.data_source.acknowledge_groups(self._draining_groups)
             result.metrics.update(self._errors.metrics())
             return result
@@ -138,6 +143,7 @@ class ManagedFullyAsyncRolloutFn(FullyAsyncRolloutFn):
         if self._output is None:
             raise RuntimeError("Prepared batches require an initialized async buffer")
         self._reserved_groups = []
+        self._reserved_queue_wait_seconds = 0.0
         task = asyncio.create_task(self(input))
         self._reservation_task = task
         try:
@@ -150,7 +156,14 @@ class ManagedFullyAsyncRolloutFn(FullyAsyncRolloutFn):
             if task.done() and self._reservation_task is task:
                 self._reservation_task = None
 
-    async def release_reservation(self, *, consume, trainer_wait_seconds=None, ready_before_consumer_seconds=0.0):
+    async def release_reservation(
+        self,
+        *,
+        consume,
+        trainer_wait_seconds=None,
+        ready_before_consumer_seconds=0.0,
+        paused=False,
+    ):
         """Transfer reserved prompts to the consumer, or regenerate unused work.
 
         Consumption leaves the checkpoint ledger pending. The executor commits
@@ -169,14 +182,19 @@ class ManagedFullyAsyncRolloutFn(FullyAsyncRolloutFn):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         groups = self._reserved_groups
+        queue_wait_seconds = float(getattr(self, "_reserved_queue_wait_seconds", 0.0))
+        self._reserved_queue_wait_seconds = 0.0
         if not consume and groups:
             self.data_source.requeue_pending_groups([g[0].group_index for g in groups])
         if consume and trainer_wait_seconds is not None and (pacer := getattr(self, "_jit_pacer", None)) is not None:
             self._jit_cold_start_pending = False
+            if paused:
+                pacer.on_pause()
             pacer.observe_step(
                 trainer_wait_seconds=trainer_wait_seconds,
                 queue_groups_after_drain=_buffered_group_count(self._output),
                 ready_before_consumer_seconds=ready_before_consumer_seconds,
+                queue_wait_seconds=queue_wait_seconds,
                 now=time.monotonic(),
             )
         self._reserved_groups = None

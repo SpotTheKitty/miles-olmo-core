@@ -100,6 +100,28 @@ def _drain_events(output: Any) -> list[asyncio.Event]:
     return []
 
 
+def preceding_rollout_exported_snapshot(args: Any, rollout_id: int) -> bool:
+    """Return True if the rollout preceding ``rollout_id`` triggered a blocking HF evaluation snapshot."""
+    if not isinstance(rollout_id, int) or rollout_id <= 0:
+        return False
+    snapshot_path = getattr(args, "core_evaluation_snapshot", None)
+    if not snapshot_path:
+        return False
+    rollout_batch = getattr(args, "rollout_batch_size", None)
+    n_samples = getattr(args, "n_samples_per_prompt", None)
+    global_batch = getattr(args, "global_batch_size", None)
+    if not rollout_batch or not n_samples or not global_batch:
+        return False
+    per_collection = (rollout_batch * n_samples) // global_batch
+    if per_collection < 1:
+        return False
+    snapshot_fn = load_function(snapshot_path)
+    prev_rollout_id = rollout_id - 1
+    start_update = prev_rollout_id * per_collection + 1
+    end_update = (prev_rollout_id + 1) * per_collection
+    return any(snapshot_fn(args, update) is not None for update in range(start_update, end_update + 1))
+
+
 class FullyAsyncRolloutFn(BaseRolloutFn):
     """Continuous rollout generation decoupled from training steps.
 
@@ -220,6 +242,29 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if (pacer := getattr(self, "_jit_pacer", None)) is not None:
             return pacer.target_groups
         return _resolve_max_retained_groups(getattr(self, "args", None))
+
+    async def pause_jit_pacer(self) -> None:
+        """Reset JIT pacer cadence/window on the producer loop across blocking saves or exports."""
+        if (pacer := getattr(self, "_jit_pacer", None)) is not None:
+            pacer.on_pause()
+
+    def save(self, rollout_id: int) -> None:
+        super().save(rollout_id)
+        if getattr(self, "_jit_pacer", None) is None:
+            return
+        worker = getattr(self, "_worker", None)
+        if worker is not None and not worker.done() and worker.get_loop().is_running():
+            worker_loop = worker.get_loop()
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is worker_loop:
+                self._jit_pacer.on_pause()
+            else:
+                asyncio.run_coroutine_threadsafe(self.pause_jit_pacer(), worker_loop).result()
+        else:
+            self._jit_pacer.on_pause()
 
     async def trigger_jit_escape(self, elapsed_wait_seconds: float) -> bool:
         """Raise the JIT cap to max_batches and wake the producer immediately while training waits."""
@@ -396,14 +441,21 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                 await asyncio.gather(escape_timer, return_exceptions=True)
 
         drain_finished = time.monotonic()
+        metrics = self._output.get_metrics(input.trainer_model_id)
+        queue_wait_seconds = float(
+            (metrics or {}).get("rollout/fully_async/completed_queue/consumer_wait_seconds", 0.0)
+        )
         pacer_metrics: dict[str, float] = {}
         if pacer is not None and getattr(self, "_reserved_groups", None) is None:
             cold_start = getattr(self, "_jit_cold_start_pending", False)
             self._jit_cold_start_pending = False
+            if not cold_start and preceding_rollout_exported_snapshot(self.args, input.rollout_id):
+                pacer.on_pause()
             prev_groups = pacer.target_groups
             pacer.observe_step(
                 trainer_wait_seconds=drain_finished - drain_started,
                 queue_groups_after_drain=_buffered_group_count(self._output),
+                queue_wait_seconds=queue_wait_seconds,
                 now=drain_finished,
                 cold_start=cold_start,
             )
@@ -425,7 +477,6 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if self._sample_filter is not None:
             self._sample_filter(args, data)
 
-        metrics = self._output.get_metrics(input.trainer_model_id)
         if pacer_metrics:
             metrics.update(pacer_metrics)
         return RolloutFnTrainOutput(samples=data, metrics=metrics)

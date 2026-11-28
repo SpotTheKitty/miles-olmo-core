@@ -129,6 +129,7 @@ def _make_managed_producer(
     producer._completed_put_started = None
     producer._draining_groups = None
     producer._reserved_groups = None
+    producer._reserved_queue_wait_seconds = 0.0
     producer._reservation_task = None
     producer._interrupted_groups = []
     producer._drain_yield_at = float("inf")
@@ -832,22 +833,22 @@ def test_jit_pacer_tightens_on_slack_bumps_on_moderate_wait_and_escapes_on_stall
         )
     assert pacer.target_batches == 3.0
 
-    # Three consecutive calm steps with large slack (batch ready 60s early on 120s step) tighten by 0.5 -> 2.5.
+    # Three consecutive calm steps with large slack (batch ready 60s early on 120s step) tighten by 0.25 -> 2.75.
     for _ in range(3):
         t += 120.0
         pacer.observe_step(
             trainer_wait_seconds=0.0, queue_groups_after_drain=256, ready_before_consumer_seconds=60.0, now=t
         )
-    assert pacer.target_batches == 2.5
+    assert pacer.target_batches == 2.75
 
-    # Three more calm steps with moderate slack tighten by 0.25 -> 2.25, then clamp at floor 2.0.
+    # Three more calm steps with moderate slack tighten by 0.25 -> 2.5, then step down to floor 2.0.
     for _ in range(3):
         t += 120.0
         pacer.observe_step(
             trainer_wait_seconds=0.2, queue_groups_after_drain=80, ready_before_consumer_seconds=0.0, now=t
         )
-    assert pacer.target_batches == 2.25
-    for _ in range(3):
+    assert pacer.target_batches == 2.5
+    for _ in range(6):
         t += 120.0
         pacer.observe_step(
             trainer_wait_seconds=0.0, queue_groups_after_drain=300, ready_before_consumer_seconds=0.0, now=t
@@ -868,20 +869,144 @@ def test_jit_pacer_tightens_on_slack_bumps_on_moderate_wait_and_escapes_on_stall
         pacer.observe_step(
             trainer_wait_seconds=0.0, queue_groups_after_drain=256, ready_before_consumer_seconds=60.0, now=t
         )
-    # Still at 4.0 through cooldown; after 3 post-cooldown calm steps it resumes tightening.
+    # Still at 4.0 through cooldown; after 3 post-cooldown calm steps it resumes tightening by 0.25 -> 3.75.
     assert pacer.target_batches == 4.0
     for _ in range(3):
         t += 120.0
         pacer.observe_step(
             trainer_wait_seconds=0.0, queue_groups_after_drain=256, ready_before_consumer_seconds=60.0, now=t
         )
-    assert pacer.target_batches == 3.5
+    assert pacer.target_batches == 3.75
 
     # Pause resets wall-clock baseline so long evals don't distort rolling trainer step time.
     pacer.on_pause()
     prev_rolling = pacer.metrics()["rollout/fully_async/jit_pacer/rolling_trainer_step_seconds"]
     pacer.observe_step(trainer_wait_seconds=0.0, queue_groups_after_drain=0, now=t + 3600.0)
     assert pacer.metrics()["rollout/fully_async/jit_pacer/rolling_trainer_step_seconds"] == pytest.approx(prev_rolling)
+
+
+def test_jit_pacer_queue_wait_vetoes_tightening_and_holds_cap_steady():
+    """Completed-queue wait >= 35% of cadence must veto tightening while holding target steady."""
+    pacer = JitRetainedPacer(
+        JitPacerConfig(
+            rollout_batch_size=256,
+            min_batches=2.0,
+            max_batches=6.64,
+            initial_batches=6.64,
+        )
+    )
+    t = 100.0
+    pacer.observe_step(trainer_wait_seconds=0.0, queue_groups_after_drain=0, now=t, cold_start=True)
+
+    # Establish 200s cadence with queue wait at 40% (80s >= 70s threshold): must hold steady despite large ready_early.
+    for _ in range(6):
+        t += 200.0
+        pacer.observe_step(
+            trainer_wait_seconds=0.0,
+            queue_groups_after_drain=256,
+            ready_before_consumer_seconds=100.0,
+            queue_wait_seconds=80.0,
+            now=t,
+        )
+    assert pacer.target_batches == pytest.approx(6.64)
+    assert pacer.metrics()["rollout/fully_async/jit_pacer/tighten_events"] == 0.0
+    assert pacer.metrics()["rollout/fully_async/jit_pacer/last_queue_wait_seconds"] == pytest.approx(80.0)
+
+    # Two low-queue-wait steps plus one high-queue-wait step (>= 35%) still veto tightening.
+    for qwt in (20.0, 20.0, 72.0):
+        t += 200.0
+        pacer.observe_step(
+            trainer_wait_seconds=0.0,
+            queue_groups_after_drain=256,
+            ready_before_consumer_seconds=100.0,
+            queue_wait_seconds=qwt,
+            now=t,
+        )
+    assert pacer.target_batches == pytest.approx(6.64)
+
+    # Three consecutive steps strictly below 35% (< 70s on 200s cadence) permit one 0.25-batch tighten.
+    for _ in range(3):
+        t += 200.0
+        pacer.observe_step(
+            trainer_wait_seconds=0.0,
+            queue_groups_after_drain=256,
+            ready_before_consumer_seconds=100.0,
+            queue_wait_seconds=40.0,
+            now=t,
+        )
+    assert pacer.target_batches == pytest.approx(6.39)
+    assert pacer.metrics()["rollout/fully_async/jit_pacer/tighten_events"] == 1.0
+
+
+def test_jit_pacer_on_pause_clears_window_skips_post_pause_tighten_and_keeps_escape_armed():
+    """Blocking save/export pause clears partial window, skips the spanning handoff, and keeps escape armed."""
+    pacer = JitRetainedPacer(
+        JitPacerConfig(
+            rollout_batch_size=256,
+            min_batches=2.0,
+            max_batches=6.64,
+            initial_batches=5.64,
+        )
+    )
+    t = 100.0
+    pacer.observe_step(trainer_wait_seconds=0.0, queue_groups_after_drain=0, now=t, cold_start=True)
+
+    # Accumulate 2 calm steps (one short of tightening) establishing a 200s cadence.
+    for _ in range(2):
+        t += 200.0
+        pacer.observe_step(
+            trainer_wait_seconds=0.0,
+            queue_groups_after_drain=256,
+            ready_before_consumer_seconds=120.0,
+            queue_wait_seconds=10.0,
+            now=t,
+        )
+    assert pacer.target_batches == pytest.approx(5.64)
+    prev_rolling = pacer.metrics()["rollout/fully_async/jit_pacer/rolling_trainer_step_seconds"]
+    assert prev_rolling == pytest.approx(200.0)
+
+    # Blocking save/export fires on_pause(); the spanning handoff arrives 770s later with ready_early=726s.
+    pacer.on_pause()
+    t += 770.0
+    pacer.observe_step(
+        trainer_wait_seconds=0.0,
+        queue_groups_after_drain=384,
+        ready_before_consumer_seconds=726.0,
+        queue_wait_seconds=0.0,
+        now=t,
+    )
+    assert pacer.target_batches == pytest.approx(5.64)
+    assert pacer.metrics()["rollout/fully_async/jit_pacer/rolling_trainer_step_seconds"] == pytest.approx(prev_rolling)
+    assert pacer.metrics()["rollout/fully_async/jit_pacer/tighten_events"] == 0.0
+
+    # Two normal post-pause steps are still not enough (proves both prior window cleared AND spanning handoff skipped).
+    for _ in range(2):
+        t += 200.0
+        pacer.observe_step(
+            trainer_wait_seconds=0.0,
+            queue_groups_after_drain=256,
+            ready_before_consumer_seconds=120.0,
+            queue_wait_seconds=10.0,
+            now=t,
+        )
+    assert pacer.target_batches == pytest.approx(5.64)
+
+    # Third normal post-pause step completes the clean 3-step window and tightens by 0.25 -> 5.39.
+    t += 200.0
+    pacer.observe_step(
+        trainer_wait_seconds=0.0,
+        queue_groups_after_drain=256,
+        ready_before_consumer_seconds=120.0,
+        queue_wait_seconds=10.0,
+        now=t,
+    )
+    assert pacer.target_batches == pytest.approx(5.39)
+
+    # Live escape and step-end escape MUST remain armed immediately after on_pause().
+    pacer.on_pause()
+    assert pacer.trigger_live_escape(elapsed_wait_seconds=10.0) is True
+    assert pacer.target_batches == pytest.approx(6.64)
+    assert pacer.metrics()["rollout/fully_async/jit_pacer/escape_events"] == 1.0
 
 
 def test_auto_jit_pacing_live_producer_tightens_and_escapes(monkeypatch):
@@ -917,13 +1042,13 @@ def test_auto_jit_pacing_live_producer_tightens_and_escapes(monkeypatch):
             assert snap["max_retained_batches"] == 3.0
             assert snap["max_retained_groups"] == 6
 
-            # Three zero-wait prepared-batch consumptions with leftover FIFO slack tighten target 3.0 -> 2.5 (5 groups).
+            # Three zero-wait prepared-batch consumptions with leftover FIFO slack tighten target 3.0 -> 2.75 (5 groups).
             for rollout_id in range(3):
                 await producer.reserve(RolloutFnTrainInput(rollout_id=rollout_id, weight_version=0))
                 await producer.release_reservation(
                     consume=True, trainer_wait_seconds=0.0, ready_before_consumer_seconds=30.0
                 )
-            assert producer._jit_pacer.target_batches == 2.5
+            assert producer._jit_pacer.target_batches == 2.75
             assert producer._max_retained_groups() == 5
 
             # A >10s trainer wait immediately snaps target to max_batches=4.0 (8 groups) and wakes refill.
@@ -934,6 +1059,127 @@ def test_auto_jit_pacing_live_producer_tightens_and_escapes(monkeypatch):
             assert producer._jit_pacer.target_batches == 4.0
             assert producer._max_retained_groups() == 8
             await _wait_until(lambda: len(producer._output._delegate._buffer) == 8, timeout=0.5)
+        finally:
+            if producer._reserved_groups is not None:
+                await producer.release_reservation(consume=False)
+            await producer.shutdown()
+
+    asyncio.run(scenario())
+
+
+def _fake_snapshot_on_update_2(args, update):
+    return "/tmp/fake-snapshot-2" if update == 2 else None
+
+
+def test_live_producer_save_queue_wait_and_snapshot_pause_hooks(monkeypatch):
+    """save() and core_evaluation_snapshot skip post-pause tightening; queue wait vetoes tightening end-to-end."""
+    _patch_observers(monkeypatch)
+
+    async def scenario():
+        producer, _ = _make_managed_producer(
+            rollout_batch_size=2,
+            n_samples_per_prompt=2,
+            async_max_concurrent_samples=16,
+            async_max_retained_batches=4.0,
+            async_data_buffer_capacity_factor=4.0,
+            use_homogeneous_buffer=True,
+        )
+        producer._jit_pacer = JitRetainedPacer(
+            JitPacerConfig(rollout_batch_size=2, min_batches=2.0, max_batches=4.0, initial_batches=3.5)
+        )
+        producer._jit_pacer._recent_trainer_steps.append(10.0)
+
+        async def generate(prompt_group):
+            for _ in prompt_group:
+                producer._scheduler.sample_done_callback()
+            return DataBufferInput(prompt_group=prompt_group, group=prompt_group)
+
+        producer._generate_group = generate
+        producer._worker = asyncio.create_task(producer._worker_loop())
+        try:
+            await _wait_until(lambda: len(producer._output._delegate._buffer) == 7)
+
+            # Accumulate 2 calm steps, then call save() (blocking checkpoint hook) before step 3.
+            for rid in range(2):
+                await producer.reserve(RolloutFnTrainInput(rollout_id=rid, weight_version=0))
+                await producer.release_reservation(
+                    consume=True, trainer_wait_seconds=0.0, ready_before_consumer_seconds=5.0
+                )
+            producer.save(1)
+            await producer.reserve(RolloutFnTrainInput(rollout_id=2, weight_version=0))
+            await producer.release_reservation(
+                consume=True, trainer_wait_seconds=0.0, ready_before_consumer_seconds=500.0
+            )
+            assert producer._jit_pacer.target_batches == 3.5
+
+            # High completed-queue wait recorded inside MeasuredDataBuffer during reserve() must veto tightening.
+            for rid in range(3, 6):
+                await producer.reserve(RolloutFnTrainInput(rollout_id=rid, weight_version=0))
+                producer._reserved_queue_wait_seconds = 5.0  # 50% of 10s rolling cadence (>= 35%)
+                await producer.release_reservation(
+                    consume=True, trainer_wait_seconds=0.0, ready_before_consumer_seconds=5.0
+                )
+            assert producer._jit_pacer.target_batches == 3.5
+            assert producer._jit_pacer.metrics()["rollout/fully_async/jit_pacer/last_queue_wait_seconds"] == 5.0
+
+            # PreparedBatch.consume(rollout_id=2) after core_evaluation_snapshot on update 2 passes paused=True.
+            loop = asyncio.get_running_loop()
+
+            def submit_local(coro):
+                fut = loop.create_future()
+                task = asyncio.create_task(coro)
+                task.add_done_callback(
+                    lambda t: (
+                        fut.cancel()
+                        if t.cancelled()
+                        else fut.set_exception(t.exception())
+                        if t.exception() is not None
+                        else fut.set_result(t.result())
+                    )
+                )
+                return fut
+
+            monkeypatch.setattr(prepared_batch.async_utils, "submit", submit_local)
+            monkeypatch.setattr(prepared_batch.tracking, "log", Mock())
+            monkeypatch.setattr(prepared_batch, "compute_rollout_step", lambda *_: 2)
+
+            exec_args = SimpleNamespace(
+                olmo_core=SimpleNamespace(publication_mode="refresh", prepared_batch_overlap=True),
+                fully_async=True,
+                offload_rollout=False,
+                rollout_batch_size=2,
+                n_samples_per_prompt=2,
+                global_batch_size=4,
+                update_weights_interval=1,
+                async_data_buffer_capacity_factor=4.0,
+                core_evaluation_snapshot=f"{__name__}._fake_snapshot_on_update_2",
+            )
+
+            async def prepare_rollout(rollout_id, *, weight_version, reserve):
+                return await producer.reserve(
+                    RolloutFnTrainInput(rollout_id=rollout_id, weight_version=weight_version)
+                )
+
+            fake_executor = SimpleNamespace(
+                args=exec_args,
+                _weight_versions_of_model_id={None: 0},
+                generate_rollout=producer,
+                data_source=SimpleNamespace(acknowledge_groups=Mock(), requeue_pending_groups=Mock()),
+                _prepare_rollout=prepare_rollout,
+            )
+
+            # Seed 2 calm observations right before rollout_id=2 (which follows update 2's snapshot).
+            for rid in range(6, 8):
+                await producer.reserve(RolloutFnTrainInput(rollout_id=rid, weight_version=0))
+                await producer.release_reservation(
+                    consume=True, trainer_wait_seconds=0.0, ready_before_consumer_seconds=5.0
+                )
+            pb = prepared_batch.PreparedBatch(fake_executor, rollout_id=2)
+            fake_executor._weight_versions_of_model_id[None] = 1
+            await asyncio.wait_for(pb.consume(2), timeout=2.0)
+            # Without snapshot pause detection, rollout_id=2 would have been the 3rd calm step and tightened to 3.25.
+            assert producer._jit_pacer.target_batches == 3.5
+            assert producer._jit_pacer.metrics()["rollout/fully_async/jit_pacer/tighten_events"] == 0.0
         finally:
             if producer._reserved_groups is not None:
                 await producer.release_reservation(consume=False)
