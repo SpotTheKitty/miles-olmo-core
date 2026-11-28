@@ -1144,15 +1144,18 @@ def test_live_producer_save_queue_wait_and_cancelled_reservation_reset(monkeypat
             )
             assert producer._jit_pacer.target_batches == 3.5
 
-            # High completed-queue wait recorded inside MeasuredDataBuffer during reserve() must veto tightening.
+            # High completed-queue wait measured by MeasuredDataBuffer during reserve() must propagate through
+            # get_metrics() -> _reserved_queue_wait_seconds -> release_reservation() and veto tightening.
             for rid in range(3, 6):
+                producer._output._delegate._consumer_wait_seconds = 5.0  # 50% of 10s rolling cadence (>= 35%)
                 await producer.reserve(RolloutFnTrainInput(rollout_id=rid, weight_version=0))
-                producer._reserved_queue_wait_seconds = 5.0  # 50% of 10s rolling cadence (>= 35%)
+                assert producer._reserved_queue_wait_seconds >= 5.0
+                assert producer._output._delegate._consumer_wait_seconds == 0.0
                 await producer.release_reservation(
                     consume=True, trainer_wait_seconds=0.0, ready_before_consumer_seconds=5.0
                 )
             assert producer._jit_pacer.target_batches == 3.5
-            assert producer._jit_pacer.metrics()["rollout/fully_async/jit_pacer/last_queue_wait_seconds"] == 5.0
+            assert producer._jit_pacer.metrics()["rollout/fully_async/jit_pacer/last_queue_wait_seconds"] >= 5.0
 
             # Cancelling a waiting reservation must discard abandoned queue wait so it does not leak to the next batch.
             hold_gate.clear()
