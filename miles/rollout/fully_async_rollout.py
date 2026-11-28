@@ -203,7 +203,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             results = await run_eval_datasets(self.state, self._eval_prompt_dataset_cache)
         finally:
             if (pacer := getattr(self, "_jit_pacer", None)) is not None:
-                pacer.on_pause()
+                pacer.on_pause(skip_next_tighten=True)
             self._producer_resumed.set()
             logger.info("Resumed fully-async producer submissions after eval")
         return RolloutFnEvalOutput(data=results)
@@ -220,6 +220,29 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if (pacer := getattr(self, "_jit_pacer", None)) is not None:
             return pacer.target_groups
         return _resolve_max_retained_groups(getattr(self, "args", None))
+
+    async def pause_jit_pacer(self, *, skip_next_tighten: bool = True) -> None:
+        """Reset JIT pacer cadence/window on the producer loop across blocking saves or exports."""
+        if (pacer := getattr(self, "_jit_pacer", None)) is not None:
+            pacer.on_pause(skip_next_tighten=skip_next_tighten)
+
+    def save(self, rollout_id: int) -> None:
+        super().save(rollout_id)
+        if getattr(self, "_jit_pacer", None) is None:
+            return
+        worker = getattr(self, "_worker", None)
+        if worker is not None and not worker.done() and worker.get_loop().is_running():
+            worker_loop = worker.get_loop()
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is worker_loop:
+                self._jit_pacer.on_pause(skip_next_tighten=True)
+            else:
+                asyncio.run_coroutine_threadsafe(self.pause_jit_pacer(skip_next_tighten=True), worker_loop).result()
+        else:
+            self._jit_pacer.on_pause(skip_next_tighten=True)
 
     async def trigger_jit_escape(self, elapsed_wait_seconds: float) -> bool:
         """Raise the JIT cap to max_batches and wake the producer immediately while training waits."""
@@ -396,6 +419,10 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
                 await asyncio.gather(escape_timer, return_exceptions=True)
 
         drain_finished = time.monotonic()
+        metrics = self._output.get_metrics(input.trainer_model_id)
+        queue_wait_seconds = float(
+            (metrics or {}).get("rollout/fully_async/completed_queue/consumer_wait_seconds", 0.0)
+        )
         pacer_metrics: dict[str, float] = {}
         if pacer is not None and getattr(self, "_reserved_groups", None) is None:
             cold_start = getattr(self, "_jit_cold_start_pending", False)
@@ -404,6 +431,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             pacer.observe_step(
                 trainer_wait_seconds=drain_finished - drain_started,
                 queue_groups_after_drain=_buffered_group_count(self._output),
+                queue_wait_seconds=queue_wait_seconds,
                 now=drain_finished,
                 cold_start=cold_start,
             )
@@ -425,7 +453,6 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         if self._sample_filter is not None:
             self._sample_filter(args, data)
 
-        metrics = self._output.get_metrics(input.trainer_model_id)
         if pacer_metrics:
             metrics.update(pacer_metrics)
         return RolloutFnTrainOutput(samples=data, metrics=metrics)

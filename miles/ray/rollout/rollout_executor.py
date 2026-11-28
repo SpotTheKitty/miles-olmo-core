@@ -145,6 +145,10 @@ class RolloutExecutor:
         )
 
     @rpc(enabled=False)
+    async def core_pause_jit_pacer(self, *, skip_next_tighten: bool = True):
+        return await core_integration.pause_jit_pacer(self.generate_rollout, skip_next_tighten=skip_next_tighten)
+
+    @rpc(enabled=False)
     async def core_commit_exposure(self, rollout_id: int):
         """Application feedback after the learner confirms a completed update."""
         return self.data_source.commit_training_batch(rollout_id)

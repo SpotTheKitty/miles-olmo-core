@@ -61,6 +61,12 @@ async def engine_drain(producer, operation: str, *, set_weight_version, **kwargs
     return result
 
 
+async def pause_jit_pacer(producer, *, skip_next_tighten: bool = True):
+    """Signal a blocking save or export pause to the producer's JIT pacer on its own loop."""
+    if hasattr(producer, "pause_jit_pacer"):
+        return await asyncio.to_thread(run, producer.pause_jit_pacer(skip_next_tighten=skip_next_tighten))
+
+
 def shutdown_rollout(producer) -> None:
     if hasattr(producer, "shutdown"):
         run(producer.shutdown())

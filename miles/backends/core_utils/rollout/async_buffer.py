@@ -85,6 +85,10 @@ class MeasuredDataBuffer(DefaultDataBuffer):
         finally:
             self._consumer_wait_seconds += time.monotonic() - started
 
+    def reset_consumer_wait(self) -> None:
+        """Discard accumulated queue wait after an abandoned or cancelled drain."""
+        self._consumer_wait_seconds = 0.0
+
     def get_metrics(self, trainer_model_id=None):
         waited, self._consumer_wait_seconds = self._consumer_wait_seconds, 0.0
         return {
@@ -147,6 +151,9 @@ class HomogeneousPolicyDataBuffer:
 
     def drain_event(self):
         return self._delegate.drain_event()
+
+    def reset_consumer_wait(self) -> None:
+        self._delegate.reset_consumer_wait()
 
     def get_metrics(self, trainer_model_id=None):
         rejected, incomplete, mixed = self._rejected, self._incomplete, self._mixed

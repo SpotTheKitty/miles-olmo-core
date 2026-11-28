@@ -338,6 +338,17 @@ async def update_weights(
     if weight_version is not None:
         await rollout_executor.set_weight_version(weight_version, trainer_model_id=trainer_model_id)
 
+    if (
+        getattr(args, "fully_async", False)
+        and getattr(args, "async_auto_jit_pacing", False)
+        and getattr(args, "core_evaluation_snapshot", None)
+        and hasattr(actor_model, "execute_workers")
+        and hasattr(rollout_executor, "core_pause_jit_pacer")
+    ):
+        exported = await actor_model.execute_workers("consume_blocking_export_pause")
+        if any(exported):
+            await rollout_executor.core_pause_jit_pacer(skip_next_tighten=True)
+
 
 async def _maybe_log_inference_engine_weight_checksums(
     args, *, inference_controller: BaseWorkerHandle, rollout_id: int | None, trainer_model_id: str | None

@@ -40,3 +40,24 @@ def test_actor_training_scores_match_direct_response_log_probs(monkeypatch):
     assert callable(actor.miles_data.get_rollout_data)
     assert callable(actor.miles_loss.compute_advantages_and_returns)
     assert callable(actor.miles_loss.loss_function)
+
+
+def test_capture_evaluation_snapshot_sets_blocking_export_pause_only_on_fresh_export(monkeypatch, tmp_path):
+    worker = object.__new__(actor.OLMoCoreTrainRayActor)
+    worker.clock = SimpleNamespace(completed_steps=50)
+    exported_targets = []
+    worker.export_hf = lambda rollout_id, path: exported_targets.append((rollout_id, path))
+    monkeypatch.setattr(actor.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(actor.dist, "broadcast_object_list", lambda obj, src=0: None)
+
+    existing_dir = tmp_path / "already-exported"
+    existing_dir.mkdir()
+    worker.capture_evaluation_snapshot(49, existing_dir)
+    assert exported_targets == []
+    assert worker.consume_blocking_export_pause() is False
+
+    fresh_dir = tmp_path / "fresh-snapshot"
+    worker.capture_evaluation_snapshot(49, fresh_dir)
+    assert exported_targets == [(49, str(fresh_dir))]
+    assert worker.consume_blocking_export_pause() is True
+    assert worker.consume_blocking_export_pause() is False
