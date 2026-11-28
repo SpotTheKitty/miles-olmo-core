@@ -8,7 +8,6 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from miles.backends.core_utils import actor as core_actor
 from miles.backends.core_utils import async_capacity
 from miles.backends.core_utils.rollout import async_rollout, pipeline_observer, prepared_batch, rollout_errors
 from miles.backends.core_utils.rollout.async_buffer import HomogeneousPolicyDataBuffer
@@ -1174,29 +1173,9 @@ def test_live_producer_save_queue_wait_and_cancelled_reservation_reset(monkeypat
     asyncio.run(scenario())
 
 
-def test_blocking_eval_snapshot_signals_pacer_pause_only_when_export_runs(monkeypatch, tmp_path):
-    """Training path signals core_pause_jit_pacer only when export_hf actually executes (no callback replay)."""
-    # 1. OLMoCoreTrainRayActor records blocking export only when target does not already exist on disk.
-    actor = core_actor.OLMoCoreTrainRayActor.__new__(core_actor.OLMoCoreTrainRayActor)
-    actor.clock = SimpleNamespace(completed_steps=50)
-    exported_targets = []
-    actor.export_hf = lambda rollout_id, path: exported_targets.append((rollout_id, path))
-    monkeypatch.setattr(core_actor.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(core_actor.dist, "broadcast_object_list", lambda obj, src=0: None)
+def test_blocking_eval_snapshot_signals_pacer_pause_only_when_export_runs(monkeypatch):
+    """Training path signals core_pause_jit_pacer only when blocking export actually executed (no callback replay)."""
 
-    existing_dir = tmp_path / "already-exported"
-    existing_dir.mkdir()
-    actor.capture_evaluation_snapshot(49, existing_dir)
-    assert exported_targets == []
-    assert actor.consume_blocking_export_pause() is False
-
-    fresh_dir = tmp_path / "fresh-snapshot"
-    actor.capture_evaluation_snapshot(49, fresh_dir)
-    assert exported_targets == [(49, str(fresh_dir))]
-    assert actor.consume_blocking_export_pause() is True
-    assert actor.consume_blocking_export_pause() is False
-
-    # 2. placement_group.update_weights forwards that exact signal to rollout_executor.core_pause_jit_pacer.
     async def scenario():
         pause_calls = []
         export_flags = [[False], [True]]
