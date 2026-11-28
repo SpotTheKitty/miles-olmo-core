@@ -132,6 +132,8 @@ class ManagedFullyAsyncRolloutFn(FullyAsyncRolloutFn):
         except BaseException:
             if not reserved:
                 self._interrupted_groups.extend(g[0].group_index for g in self._draining_groups)
+            if (reset_wait := getattr(self._output, "reset_consumer_wait", None)) is not None:
+                reset_wait()
             raise
         finally:
             self._draining_groups = None
@@ -162,7 +164,6 @@ class ManagedFullyAsyncRolloutFn(FullyAsyncRolloutFn):
         consume,
         trainer_wait_seconds=None,
         ready_before_consumer_seconds=0.0,
-        paused=False,
     ):
         """Transfer reserved prompts to the consumer, or regenerate unused work.
 
@@ -184,12 +185,13 @@ class ManagedFullyAsyncRolloutFn(FullyAsyncRolloutFn):
         groups = self._reserved_groups
         queue_wait_seconds = float(getattr(self, "_reserved_queue_wait_seconds", 0.0))
         self._reserved_queue_wait_seconds = 0.0
-        if not consume and groups:
-            self.data_source.requeue_pending_groups([g[0].group_index for g in groups])
+        if not consume:
+            if groups:
+                self.data_source.requeue_pending_groups([g[0].group_index for g in groups])
+            if (reset_wait := getattr(self._output, "reset_consumer_wait", None)) is not None:
+                reset_wait()
         if consume and trainer_wait_seconds is not None and (pacer := getattr(self, "_jit_pacer", None)) is not None:
             self._jit_cold_start_pending = False
-            if paused:
-                pacer.on_pause()
             pacer.observe_step(
                 trainer_wait_seconds=trainer_wait_seconds,
                 queue_groups_after_drain=_buffered_group_count(self._output),

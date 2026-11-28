@@ -4,7 +4,6 @@ import asyncio
 import time
 from contextlib import suppress
 
-from miles.rollout.fully_async_rollout import preceding_rollout_exported_snapshot
 from miles.utils import async_utils, logger_utils
 from miles.utils.data import remove_rollout_data_refs
 from miles.utils.metric_utils import compute_rollout_step
@@ -93,7 +92,6 @@ class PreparedBatch:
                 consume=True,
                 trainer_wait_seconds=consumer_wait,
                 ready_before_consumer_seconds=ready_before,
-                paused=preceding_rollout_exported_snapshot(self.executor.args, rollout_id),
             )
         else:
             release_coro = self.executor.generate_rollout.release_reservation(consume=True)

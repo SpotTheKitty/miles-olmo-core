@@ -111,11 +111,18 @@ class JitRetainedPacer:
     def target_groups(self) -> int:
         return max(self.config.rollout_batch_size, math.floor(self._target_batches * self.config.rollout_batch_size))
 
-    def on_pause(self) -> None:
-        """Reset wall-clock step tracking, clear partial tightening window, and skip the next handoff for tightening."""
+    def on_pause(self, *, skip_next_tighten: bool = False) -> None:
+        """Reset wall-clock step tracking; optionally clear the window and skip the next tighten observation.
+
+        Routine publication boundaries pass ``skip_next_tighten=False`` so cadence re-anchors
+        without suppressing tightening. Blocking saves, HF snapshot exports, and shared-engine
+        evals pass ``skip_next_tighten=True`` so extra wall time during the pause cannot trigger
+        a spurious tighten.
+        """
         self._last_handoff_at = None
-        self._clear_window()
-        self._skip_next_tighten_sample = True
+        if skip_next_tighten:
+            self._clear_window()
+            self._skip_next_tighten_sample = True
 
     def trigger_live_escape(self, *, elapsed_wait_seconds: float) -> bool:
         """Snap immediately to ``max_batches`` while the trainer is actively waiting past escape threshold.

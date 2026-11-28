@@ -87,6 +87,14 @@ class RollingPublication:
         if self.version is None:
             raise RuntimeError("rolling publication has not been initialized")
         self.version += 1
+        if (
+            getattr(self.args, "fully_async", False)
+            and getattr(self.args, "async_auto_jit_pacing", False)
+            and getattr(self.args, "core_evaluation_snapshot", None)
+            and hasattr(self.manager, "core_pause_jit_pacer")
+        ):
+            if any(await self.learner.execute_workers("consume_blocking_export_pause")):
+                await self.manager.core_pause_jit_pacer(skip_next_tighten=True)
         return await self.manager.core_engine_drain("step", version=self.version)
 
     async def publish(self):

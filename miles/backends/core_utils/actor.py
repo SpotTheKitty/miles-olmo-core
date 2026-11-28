@@ -916,6 +916,12 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             return
         updater.close()
 
+    def consume_blocking_export_pause(self) -> bool:
+        """Return True once if a blocking evaluation snapshot export ran since the last check."""
+        exported = bool(getattr(self, "_blocking_export_since_sync", False))
+        self._blocking_export_since_sync = False
+        return exported
+
     def capture_evaluation_snapshot(self, rollout_id, target):
         target = Path(target)
         # All ranks make the same decision; a failed collective/export propagates.
@@ -923,6 +929,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         dist.broadcast_object_list(exists, src=0)
         if not exists[0]:
             self.export_hf(rollout_id, str(target))
+            self._blocking_export_since_sync = True
             if dist.get_rank() == 0:
                 logger.info(
                     "Background evaluation snapshot complete: update=%s path=%s", self.clock.completed_steps, target
