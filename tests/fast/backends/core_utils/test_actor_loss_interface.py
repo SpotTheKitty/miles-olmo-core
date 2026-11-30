@@ -48,7 +48,12 @@ def test_capture_evaluation_snapshot_sets_blocking_export_pause_only_on_fresh_ex
     exported_targets = []
     worker.export_hf = lambda rollout_id, path: exported_targets.append((rollout_id, path))
     monkeypatch.setattr(actor.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(actor.dist, "broadcast_object_list", lambda obj, src=0: None)
+    worker._export_gloo_group = object()
+    monkeypatch.setattr(
+        actor.dist,
+        "broadcast_object_list",
+        lambda obj, src=0, group=None: None if group is worker._export_gloo_group else pytest.fail("default group"),
+    )
 
     existing_dir = tmp_path / "already-exported"
     existing_dir.mkdir()

@@ -959,9 +959,10 @@ class OLMoCoreTrainRayActor(TrainRayActor):
 
     def capture_evaluation_snapshot(self, rollout_id, target):
         target = Path(target)
-        # All ranks make the same decision; a failed collective/export propagates.
+        # All ranks make the same decision; a failed collective/export propagates. The
+        # check reads the snapshot filesystem, so it waits on the export group's timeout.
         exists = [target.exists() if dist.get_rank() == 0 else None]
-        dist.broadcast_object_list(exists, src=0)
+        dist.broadcast_object_list(exists, src=0, group=self._export_gloo_group)
         if not exists[0]:
             self._blocking_export_since_sync = True
             try:
