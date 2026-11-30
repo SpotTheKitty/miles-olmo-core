@@ -89,7 +89,9 @@ def _export_rank(rank, world_size, tmp_path, fail_rank, hidden_rank, hidden_exis
             # The same pathname is a different (empty or absent) directory on this node.
             elsewhere = tmp_path / f"node-local-{rank}" / "snapshot"
             if hidden_exists:
+                # A stale, malformed probe from an unrelated export must still vote "no".
                 elsewhere.mkdir(parents=True)
+                (elsewhere / hf_snapshot.PROBE_NAME).write_bytes(b"\xff\xfe")
             probe_matches = hf_snapshot.probe_matches
             monkeypatch.setattr(hf_snapshot, "probe_matches", lambda target, token: probe_matches(elsewhere, token))
         agree = worker._agree
@@ -163,7 +165,8 @@ def test_a_failed_shard_write_is_an_evaluation_gap_on_every_rank(tmp_path):
 def test_a_directory_other_ranks_do_not_share_falls_back_to_a_rank_zero_writer(tmp_path, hidden_exists):
     results = _run(tmp_path, hidden_rank=1, hidden_exists=hidden_exists)
     if hidden_exists:
-        assert list((tmp_path / "node-local-1" / "snapshot").iterdir()) == []
+        elsewhere = tmp_path / "node-local-1" / "snapshot"
+        assert [path.name for path in elsewhere.iterdir()] == [hf_snapshot.PROBE_NAME]
     target = tmp_path / "snapshot"
 
     assert (target / HF_EXPORT_COMPLETE_MARKER).is_file()

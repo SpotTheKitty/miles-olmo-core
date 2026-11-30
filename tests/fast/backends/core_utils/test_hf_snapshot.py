@@ -184,6 +184,11 @@ def test_probe_matches_only_the_directory_rank_zero_created(tmp_path):
     other.mkdir()
     assert not hf_snapshot.probe_matches(other, "token-a")
     assert not hf_snapshot.probe_matches(tmp_path / "absent", "token-a")
+    (other / hf_snapshot.PROBE_NAME).write_bytes(b"\xff\xfe not utf-8")
+    assert not hf_snapshot.probe_matches(other, "token-a")
+    (other / hf_snapshot.PROBE_NAME).unlink()
+    (other / hf_snapshot.PROBE_NAME).mkdir()
+    assert not hf_snapshot.probe_matches(other, "token-a")
 
 
 def test_commit_removes_the_probe_then_marks_complete(tmp_path):

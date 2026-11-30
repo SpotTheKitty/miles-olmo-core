@@ -82,9 +82,10 @@ def write_probe(target: Path, token: str) -> None:
 
 def probe_matches(target: Path, token: str) -> bool:
     """Whether this rank sees rank 0's probe, i.e. the same directory rank 0 created."""
+    # Never raise: every rank must reach the collective vote, so anything unreadable is a "no".
     try:
-        return (target / PROBE_NAME).read_text() == token
-    except OSError:
+        return (target / PROBE_NAME).read_bytes() == token.encode()
+    except Exception:
         return False
 
 
