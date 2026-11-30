@@ -958,8 +958,8 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                 self.export_hf(rollout_id, str(target))
             except AgreedError as error:
                 # Every rank raised this at the same point (for example a full or unwritable
-                # disk), so training continues consistently; the snapshot has no marker and
-                # is never evaluated. Collective failures and timeouts still propagate.
+                # disk), so training continues consistently; no committed snapshot exists, so
+                # nothing is evaluated. Collective failures and timeouts still propagate.
                 if dist.get_rank() == 0:
                     logger.warning("BACKGROUND EVALUATION GAP: snapshot export to %s failed: %s", target, error)
                 return
@@ -979,12 +979,19 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         state = models.export_state(
             self.train_module, self.hf_config, retain=lambda name, value: plan.assign(name, value) == rank
         )
-        # The slowest shard write bounds this wait, so it uses the export group's
-        # timeout instead of the default 30 minute Gloo timeout.
-        self._agree(
-            lambda: hf_snapshot.write_shard(target, plan, shard=rank, state=state), group=self._export_gloo_group
-        )
-        self._agree(lambda: (target / HF_EXPORT_COMPLETE_MARKER).touch() if rank == 0 else None)
+        try:
+            # The slowest shard write bounds this wait, so it uses the export group's
+            # timeout instead of the default 30 minute Gloo timeout.
+            self._agree(
+                lambda: hf_snapshot.write_shard(target, plan, shard=rank, state=state), group=self._export_gloo_group
+            )
+            self._agree(lambda: (target / HF_EXPORT_COMPLETE_MARKER).touch() if rank == 0 else None)
+        except AgreedError:
+            # Every rank has stopped writing, so rank 0 can remove the directory it created
+            # instead of leaving partial shards to fill the filesystem.
+            if rank == 0:
+                shutil.rmtree(target, ignore_errors=True)
+            raise
 
     def _prepare_hf_snapshot(self, target):
         target.mkdir(parents=True, exist_ok=False)

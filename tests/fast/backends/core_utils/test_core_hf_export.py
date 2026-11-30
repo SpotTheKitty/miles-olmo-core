@@ -139,9 +139,10 @@ def test_a_failed_shard_write_is_an_evaluation_gap_on_every_rank(tmp_path):
     results = _run(tmp_path, fail_rank=1)
     target = tmp_path / "snapshot"
 
-    # Both ranks returned from capture_evaluation_snapshot; the snapshot is never committed.
-    assert not (target / HF_EXPORT_COMPLETE_MARKER).exists()
-    assert (target / "model-00001-of-00002.safetensors").is_file()
+    # Both ranks returned from capture_evaluation_snapshot; rank 0 wrote its shard, then
+    # removed the uncommitted directory so partial shards do not accumulate.
+    assert [len(result["written"]) for result in results] == [1, 0]
+    assert not target.exists()
     assert [result["blocking"] for result in results] == [True, True]
 
 
@@ -153,9 +154,29 @@ def test_direct_export_still_raises_agreed_failures(tmp_path, monkeypatch):
     (tmp_path / "base").mkdir()
     (tmp_path / "snapshot").mkdir()
 
-    # An existing directory is refused before any collective export starts.
+    (tmp_path / "snapshot" / "keep.txt").write_text("pre-existing")
+
+    # An existing directory is refused before any collective export starts, and left alone.
     with pytest.raises(actor.AgreedError, match="FileExistsError"):
         worker.export_hf(49, str(tmp_path / "snapshot"))
+    assert (tmp_path / "snapshot" / "keep.txt").read_text() == "pre-existing"
+
+
+def test_failed_direct_export_removes_its_partial_directory(tmp_path, monkeypatch):
+    _patch_exports(monkeypatch, [])
+    worker = _worker(tmp_path)
+    worker._export_gloo_group = None
+    _single_rank(monkeypatch)
+    (tmp_path / "base").mkdir()
+
+    def full_disk(target, plan, *, shard, state):
+        (target / "model-00001-of-00001.safetensors").write_bytes(b"partial")
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(hf_snapshot, "write_shard", full_disk)
+    with pytest.raises(actor.AgreedError, match="No space left"):
+        worker.export_hf(49, str(tmp_path / "snapshot"))
+    assert not (tmp_path / "snapshot").exists()
 
 
 def test_non_agreed_export_errors_still_stop_training(tmp_path, monkeypatch):
