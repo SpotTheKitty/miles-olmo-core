@@ -70,7 +70,7 @@ def _single_rank(monkeypatch):
     monkeypatch.setattr(distributed_utils, "get_gloo_group", lambda: None)
 
 
-def _export_rank(rank, world_size, tmp_path, fail_rank):
+def _export_rank(rank, world_size, tmp_path, fail_rank, hidden_rank):
     monkeypatch = pytest.MonkeyPatch()
     dist.init_process_group(
         backend="gloo", store=dist.FileStore(str(tmp_path / "store"), world_size), rank=rank, world_size=world_size
@@ -85,6 +85,9 @@ def _export_rank(rank, world_size, tmp_path, fail_rank):
             monkeypatch.setattr(
                 hf_snapshot, "write_shard", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full"))
             )
+        if rank == hidden_rank:
+            # The snapshot path is local to another node, so this rank cannot see it.
+            monkeypatch.setattr(hf_snapshot, "directory_visible", lambda target: False)
         agree = worker._agree
         worker._agree = lambda operation, *, group=None: agreed_groups.append(group) or agree(operation, group=group)
         (tmp_path / "base").mkdir(exist_ok=True)
@@ -103,8 +106,8 @@ def _export_rank(rank, world_size, tmp_path, fail_rank):
         dist.destroy_process_group()
 
 
-def _run(tmp_path, *, world_size=2, fail_rank=-1):
-    mp.spawn(_export_rank, args=(world_size, tmp_path, fail_rank), nprocs=world_size, join=True)
+def _run(tmp_path, *, world_size=2, fail_rank=-1, hidden_rank=-1):
+    mp.spawn(_export_rank, args=(world_size, tmp_path, fail_rank, hidden_rank), nprocs=world_size, join=True)
     return [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(world_size)]
 
 
@@ -144,6 +147,43 @@ def test_a_failed_shard_write_is_an_evaluation_gap_on_every_rank(tmp_path):
     assert [len(result["written"]) for result in results] == [1, 0]
     assert not target.exists()
     assert [result["blocking"] for result in results] == [True, True]
+
+
+def test_a_path_other_ranks_cannot_see_falls_back_to_a_rank_zero_writer(tmp_path):
+    results = _run(tmp_path, hidden_rank=1)
+    target = tmp_path / "snapshot"
+
+    assert (target / HF_EXPORT_COMPLETE_MARKER).is_file()
+    assert [path.name for path in target.glob("*.safetensors")] == ["model-00001-of-00001.safetensors"]
+    state = _state()
+    assert results[0]["written"] == [sorted(state)]
+    assert results[1]["written"] == [[]]
+    index = json.loads((target / hf_snapshot.INDEX_NAME).read_text())
+    assert set(index["weight_map"].values()) == {"model-00001-of-00001.safetensors"}
+    with safe_open(target / "model-00001-of-00001.safetensors", framework="pt", device="cpu") as source:
+        for name, value in state.items():
+            torch.testing.assert_close(source.get_tensor(name), value, rtol=0, atol=0)
+
+
+def test_a_failed_metadata_write_removes_the_new_directory_so_the_export_can_retry(tmp_path, monkeypatch):
+    _patch_exports(monkeypatch, [])
+    worker = _worker(tmp_path)
+    worker._export_gloo_group = None
+    _single_rank(monkeypatch)
+    (tmp_path / "base").mkdir()
+    saved = models.save_hf_config
+
+    def failing_config(hf, path):
+        raise OSError("quota exceeded")
+
+    monkeypatch.setattr(models, "save_hf_config", failing_config)
+    with pytest.raises(actor.AgreedError, match="quota exceeded"):
+        worker.export_hf(49, str(tmp_path / "snapshot"))
+    assert not (tmp_path / "snapshot").exists()
+
+    monkeypatch.setattr(models, "save_hf_config", saved)
+    worker.export_hf(49, str(tmp_path / "snapshot"))
+    assert (tmp_path / "snapshot" / HF_EXPORT_COMPLETE_MARKER).is_file()
 
 
 def test_direct_export_still_raises_agreed_failures(tmp_path, monkeypatch):

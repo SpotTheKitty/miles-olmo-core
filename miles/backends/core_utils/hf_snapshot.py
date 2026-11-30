@@ -3,7 +3,8 @@
 The collective export gives every rank each full HF tensor. Instead of rank 0
 copying the whole model to host memory and streaming it into one file, each rank
 keeps a byte-balanced share and writes it as its own shard, in parallel, into the
-shared snapshot directory. Rank 0 also writes the standard HF index.
+shared snapshot directory. Rank 0 also writes the standard HF index. A plan with
+one shard is the rank-0-only fallback for a directory other ranks cannot see.
 """
 
 import json
@@ -58,11 +59,11 @@ def write_shard(target: Path, plan: ShardPlan, *, shard: int, state: Mapping[str
     """Write ``shard``'s tensors into ``target``; shard 0 also writes the index."""
     if set(state) != plan.names(shard):
         raise RuntimeError(f"Shard {shard} holds {len(state)} tensors but the plan assigns {len(plan.names(shard))}")
-    if not target.is_dir():
-        raise FileNotFoundError(
-            f"Snapshot directory {target} is not visible here; HF export needs a shared filesystem"
-        )
     file_name = plan.file_names().get(shard)
+    if file_name is None and shard != 0:
+        return
+    if not directory_visible(target):
+        raise FileNotFoundError(f"Snapshot directory {target} is not visible on this rank")
     if file_name is not None:
         safetensors_torch.save_file(_owned_tensors(state), target / file_name, metadata={"format": "pt"})
     if shard == 0:
@@ -70,6 +71,10 @@ def write_shard(target: Path, plan: ShardPlan, *, shard: int, state: Mapping[str
         if not index["weight_map"]:
             raise RuntimeError(f"HF export to {target} produced no weights")
         (target / INDEX_NAME).write_text(json.dumps(index, indent=2) + "\n")
+
+
+def directory_visible(target: Path) -> bool:
+    return target.is_dir()
 
 
 def _owned_tensors(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:

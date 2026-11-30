@@ -971,11 +971,23 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             logger.warning("BACKGROUND EVALUATION GAP: incomplete snapshot retained at %s", target)
 
     def export_hf(self, rollout_id, path):
-        """Collectively write an HF snapshot: one safetensors shard per rank, written in parallel."""
+        """Collectively write an HF snapshot.
+
+        When every rank sees the snapshot directory (a shared filesystem), each rank writes
+        one shard in parallel; otherwise (a path local to rank 0's node) rank 0 writes the
+        whole model as a single shard, as before.
+        """
         target = Path(path)
         rank = dist.get_rank()
         self._agree(lambda: self._prepare_hf_snapshot(target) if rank == 0 else None)
-        plan = hf_snapshot.ShardPlan(dist.get_world_size())
+        visible = [None] * dist.get_world_size()
+        dist.all_gather_object(
+            visible, hf_snapshot.directory_visible(target), group=distributed_utils.get_gloo_group()
+        )
+        shared = all(visible)
+        if rank == 0 and not shared:
+            logger.warning("HF export: %s is not visible on every rank; rank 0 writes the whole model", target)
+        plan = hf_snapshot.ShardPlan(dist.get_world_size() if shared else 1)
         state = models.export_state(
             self.train_module, self.hf_config, retain=lambda name, value: plan.assign(name, value) == rank
         )
@@ -995,12 +1007,17 @@ class OLMoCoreTrainRayActor(TrainRayActor):
 
     def _prepare_hf_snapshot(self, target):
         target.mkdir(parents=True, exist_ok=False)
-        models.save_hf_config(self.hf_config, target)
-        load_tokenizer(self.args.hf_checkpoint).save_pretrained(target)
-        for name in ("chat_template.jinja", "generation_config.json"):
-            source = Path(self.args.hf_checkpoint) / name
-            if source.is_file():
-                shutil.copyfile(source, target / name)
+        try:
+            models.save_hf_config(self.hf_config, target)
+            load_tokenizer(self.args.hf_checkpoint).save_pretrained(target)
+            for name in ("chat_template.jinja", "generation_config.json"):
+                source = Path(self.args.hf_checkpoint) / name
+                if source.is_file():
+                    shutil.copyfile(source, target / name)
+        except Exception:
+            # Remove only the directory created here, so a later export can retry the path.
+            shutil.rmtree(target, ignore_errors=True)
+            raise
 
     def sleep(self, tags=None):
         raise NotImplementedError("Core trainer offload is not qualified; use --no-offload-train")

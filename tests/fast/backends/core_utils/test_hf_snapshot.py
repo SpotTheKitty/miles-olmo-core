@@ -157,10 +157,13 @@ def test_write_shard_rejects_a_state_that_does_not_match_the_plan(tmp_path):
         hf_snapshot.write_shard(tmp_path, plan, shard=0, state={"b": torch.empty(2)})
 
 
-def test_write_shard_requires_the_directory_rank_zero_created(tmp_path):
+def test_write_shard_requires_the_directory_only_where_a_file_is_written(tmp_path):
     plan, _ = _plan({"a": torch.empty(2), "b": torch.empty(2)}, 2)
-    with pytest.raises(FileNotFoundError, match="shared filesystem"):
+    with pytest.raises(FileNotFoundError, match="not visible"):
         hf_snapshot.write_shard(tmp_path / "missing", plan, shard=1, state={"b": torch.empty(2)})
+    # Rank-0-only fallback: a rank that owns no shard never touches the (node-local) directory.
+    single, _ = _plan({"a": torch.empty(2), "b": torch.empty(2)}, 1)
+    hf_snapshot.write_shard(tmp_path / "missing", single, shard=1, state={})
 
 
 def test_rank_without_tensors_writes_nothing_and_empty_export_fails(tmp_path):
