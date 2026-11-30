@@ -1,16 +1,22 @@
 """Failure-only forensics for non-finite forward passes and policy losses.
 
-Healthy microbatches pay only a single finiteness check plus the existing rank
-agreement gather. Only when at least one rank observes non-finite logits or loss
-do all ranks participate in a symmetric ``torch.no_grad()`` replay of the
-failing microbatch (preserving EP/FSDP collectives) while failing ranks attach
-module forward hooks to pinpoint the first offending layer, verify parameter
-finiteness, and persist a compact JSON + single-pack ``.pt`` reproducer.
+Healthy microbatches pay only a zero-allocation finiteness check plus the
+existing rank agreement gather. Only when at least one rank observes non-finite
+logits or loss do all ranks participate in a symmetric ``torch.no_grad()``
+replay of the failing microbatch (preserving EP/FSDP collectives) while failing
+ranks attach exception-contained, zero-allocation module forward hooks to
+pinpoint the first offending layer, verify parameter finiteness, and write a
+structural JSON report under ``<save>/nonfinite-dumps/``.
+
+Raw microbatch ``.pt`` bundles (which contain token IDs and training metadata)
+are opt-in via ``OI_MILES_NONFINITE_DUMP_BATCH=1`` so shared checkpoint roots
+do not persist raw prompt/completion content by default.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import socket
 from pathlib import Path
 from typing import Any
@@ -22,6 +28,8 @@ from miles.backends.core_utils import data
 from miles.utils import distributed_utils, logger_utils
 
 logger = logger_utils.setup_logger(__name__)
+
+DUMP_BATCH_ENV = "OI_MILES_NONFINITE_DUMP_BATCH"
 
 
 def _iter_tensors(obj: Any):
@@ -35,9 +43,14 @@ def _iter_tensors(obj: Any):
             yield from _iter_tensors(value)
 
 
-def _is_finite_zero_alloc(tensor: torch.Tensor) -> bool:
-    """Check finiteness via amin/amax reductions without allocating a boolean mask."""
+def _to_local_detached(tensor: torch.Tensor) -> torch.Tensor:
     detached = tensor.detach()
+    return detached.to_local() if hasattr(detached, "to_local") else detached
+
+
+def _is_finite_zero_alloc(tensor: torch.Tensor) -> bool:
+    """Check finiteness via local amin/amax reductions without allocating a boolean mask."""
+    detached = _to_local_detached(tensor)
     if detached.numel() == 0:
         return True
     if not detached.is_floating_point() and not detached.is_complex():
@@ -50,7 +63,7 @@ def _is_finite_zero_alloc(tensor: torch.Tensor) -> bool:
 
 
 def _tensor_stats(tensor: torch.Tensor, *, chunk_rows: int = 4096) -> dict[str, Any]:
-    detached = tensor.detach()
+    detached = _to_local_detached(tensor)
     stats: dict[str, Any] = {
         "shape": list(detached.shape),
         "dtype": str(detached.dtype),
@@ -80,8 +93,10 @@ def _tensor_stats(tensor: torch.Tensor, *, chunk_rows: int = 4096) -> dict[str, 
     return stats
 
 
-def _first_nonfinite_token(logits: torch.Tensor, total_lengths: list[int] | None, *, chunk_rows: int = 4096) -> dict[str, Any]:
-    detached = logits.detach()
+def _first_nonfinite_token(
+    logits: torch.Tensor, total_lengths: list[int] | None, *, chunk_rows: int = 4096
+) -> dict[str, Any]:
+    detached = _to_local_detached(logits)
     token_index = None
     if detached.ndim >= 2:
         rows = detached.reshape(-1, detached.shape[-1])
@@ -133,10 +148,26 @@ def _list_finite(values: Any) -> bool | None:
     if values is None:
         return None
     if isinstance(values, torch.Tensor):
-        return bool(torch.isfinite(values.detach()).all())
+        return _is_finite_zero_alloc(values)
     if isinstance(values, (list, tuple)):
-        return all(bool(torch.isfinite(torch.as_tensor(item).detach()).all()) for item in values)
+        return all(_is_finite_zero_alloc(torch.as_tensor(item)) for item in values)
     return None
+
+
+def _normalize_int_list(value: Any) -> list[int] | None:
+    if value is None:
+        return None
+    if isinstance(value, torch.Tensor):
+        return [int(x) for x in value.detach().cpu().reshape(-1).tolist()]
+    if isinstance(value, (list, tuple)):
+        result = []
+        for item in value:
+            if isinstance(item, torch.Tensor):
+                result.extend(int(x) for x in item.detach().cpu().reshape(-1).tolist())
+            else:
+                result.append(int(item))
+        return result
+    return [int(value)]
 
 
 def _gpu_uuid() -> str | None:
@@ -186,15 +217,8 @@ def _masked_finiteness(values: Any, masks: Any) -> dict[str, bool | None]:
 
 
 def _summarize_batch(batch: dict[str, Any]) -> dict[str, Any]:
-    doc_lens = batch.get("doc_lens")
-    if isinstance(doc_lens, torch.Tensor):
-        doc_lens_list = [int(x) for x in doc_lens.detach().cpu().reshape(-1).tolist()]
-    elif isinstance(doc_lens, (list, tuple)):
-        doc_lens_list = [int(x) for x in doc_lens]
-    else:
-        doc_lens_list = None
-    total_lengths = [int(x) for x in batch["total_lengths"]] if batch.get("total_lengths") is not None else None
-    response_lengths = [int(x) for x in batch["response_lengths"]] if batch.get("response_lengths") is not None else None
+    total_lengths = _normalize_int_list(batch.get("total_lengths"))
+    response_lengths = _normalize_int_list(batch.get("response_lengths"))
     try:
         behavior_versions = sorted(set(data.policy_versions(batch)))
     except Exception:
@@ -202,8 +226,8 @@ def _summarize_batch(batch: dict[str, Any]) -> dict[str, Any]:
     loss_masks = batch.get("loss_masks")
     return {
         "tokens_shape": list(batch["tokens"].shape) if isinstance(batch.get("tokens"), torch.Tensor) else None,
-        "doc_lens": doc_lens_list,
-        "max_doc_lens": int(batch["max_doc_lens"]) if batch.get("max_doc_lens") is not None else None,
+        "doc_lens": _normalize_int_list(batch.get("doc_lens")),
+        "max_doc_lens": _normalize_int_list(batch.get("max_doc_lens")),
         "total_lengths": total_lengths,
         "response_lengths": response_lengths,
         "behavior_versions": behavior_versions,
@@ -217,27 +241,37 @@ def _summarize_batch(batch: dict[str, Any]) -> dict[str, Any]:
 
 
 def bisect_forward(model: torch.nn.Module, forward_fn) -> dict[str, Any]:
-    """Re-run one microbatch under ``torch.no_grad()`` and record the first non-finite module."""
-    capture: dict[str, Any] = {"first_nonfinite": None}
+    """Re-run one microbatch under ``torch.no_grad()`` and record the first non-finite module.
+
+    Hooks perform only zero-allocation finiteness checks and contain any
+    diagnostic exception so a failing rank never aborts mid-forward before
+    later EP or FSDP collectives execute across peers.
+    """
+    capture: dict[str, Any] = {"first_nonfinite": None, "hook_errors": []}
     handles = []
 
     def make_hook(module_name: str):
         def hook(mod: torch.nn.Module, inputs: tuple[Any, ...], output: Any):
             if capture["first_nonfinite"] is not None:
                 return
-            out_tensors = list(_iter_tensors(output))
-            bad_output = next((t for t in out_tensors if not _is_finite_zero_alloc(t)), None)
-            if bad_output is None:
-                return
-            in_tensors = list(_iter_tensors(inputs))
-            inputs_finite = all(_is_finite_zero_alloc(t) for t in in_tensors)
-            capture["first_nonfinite"] = {
-                "module": module_name or "<root>",
-                "class": type(mod).__name__,
-                "inputs_finite": inputs_finite,
-                **_module_params_finiteness(mod),
-                "output_stats": _tensor_stats(bad_output),
-            }
+            try:
+                out_tensors = list(_iter_tensors(output))
+                bad_output = next((t for t in out_tensors if not _is_finite_zero_alloc(t)), None)
+                if bad_output is None:
+                    return
+                in_tensors = list(_iter_tensors(inputs))
+                inputs_finite = all(_is_finite_zero_alloc(t) for t in in_tensors)
+                capture["first_nonfinite"] = {
+                    "module": module_name or "<root>",
+                    "class": type(mod).__name__,
+                    "inputs_finite": inputs_finite,
+                    **_module_params_finiteness(mod),
+                    "output_shape": list(bad_output.detach().shape),
+                    "output_dtype": str(bad_output.detach().dtype),
+                }
+            except Exception as exc:
+                if len(capture["hook_errors"]) < 8:
+                    capture["hook_errors"].append(f"{module_name or '<root>'}: {type(exc).__name__}: {exc}")
 
         return hook
 
@@ -252,6 +286,7 @@ def bisect_forward(model: torch.nn.Module, forward_fn) -> dict[str, Any]:
             "replay_logits_finite": replay_finite,
             "replay_logits_stats": None if replay_finite else _tensor_stats(replay_logits),
             "first_nonfinite_module": capture["first_nonfinite"],
+            "hook_errors": capture["hook_errors"],
         }
     except Exception as exc:
         return {
@@ -259,13 +294,21 @@ def bisect_forward(model: torch.nn.Module, forward_fn) -> dict[str, Any]:
             "replay_logits_finite": None,
             "replay_logits_stats": None,
             "first_nonfinite_module": capture["first_nonfinite"],
+            "hook_errors": capture["hook_errors"],
         }
     finally:
         for handle in handles:
             handle.remove()
 
 
-def _persist_dump(save_dir: str | None, step: int, rank: int, microbatch_index: int, report: dict[str, Any], batch: dict[str, Any]) -> dict[str, str | None]:
+def _persist_dump(
+    save_dir: str | None,
+    step: int,
+    rank: int,
+    microbatch_index: int,
+    report: dict[str, Any],
+    batch: dict[str, Any],
+) -> dict[str, str | None]:
     if not save_dir:
         return {"report_path": None, "batch_path": None}
     dump_dir = Path(save_dir) / "nonfinite-dumps"
@@ -274,26 +317,26 @@ def _persist_dump(save_dir: str | None, step: int, rank: int, microbatch_index: 
     batch_path = dump_dir / f"{stem}.pt"
     saved_report = None
     saved_batch = None
-    try:
-        dump_dir.mkdir(parents=True, exist_ok=True)
-        # Preserve only the failing microbatch inputs needed for offline replay.
-        bundle_keys = (
-            "tokens",
-            "doc_lens",
-            "max_doc_lens",
-            "total_lengths",
-            "response_lengths",
-            "loss_masks",
-            "advantages",
-            "rollout_log_probs",
-            "rollout_routed_experts",
-            "train_metadata",
-        )
-        bundle = {key: _cpu_clone(batch[key]) for key in bundle_keys if key in batch}
-        torch.save(bundle, batch_path)
-        saved_batch = str(batch_path)
-    except Exception as exc:
-        logger.warning("Failed to save non-finite microbatch bundle %s: %s", batch_path, exc)
+    if os.environ.get(DUMP_BATCH_ENV) == "1":
+        try:
+            dump_dir.mkdir(parents=True, exist_ok=True)
+            bundle_keys = (
+                "tokens",
+                "doc_lens",
+                "max_doc_lens",
+                "total_lengths",
+                "response_lengths",
+                "loss_masks",
+                "advantages",
+                "rollout_log_probs",
+                "rollout_routed_experts",
+                "train_metadata",
+            )
+            bundle = {key: _cpu_clone(batch[key]) for key in bundle_keys if key in batch}
+            torch.save(bundle, batch_path)
+            saved_batch = str(batch_path)
+        except Exception as exc:
+            logger.warning("Failed to save non-finite microbatch bundle %s: %s", batch_path, exc)
     try:
         dump_dir.mkdir(parents=True, exist_ok=True)
         payload = {**report, "report_path": str(report_path), "batch_dump_path": saved_batch}
@@ -309,13 +352,17 @@ def _format_concise_error(rank: int, reason: str, report: dict[str, Any], report
     logits_stats = report.get("logits_stats") or {}
     if not logits_stats.get("finite", True):
         token_info = report.get("logits_location") or {}
-        parts.append(f"logits(nan={logits_stats.get('nan_count')}, inf={logits_stats.get('inf_count')}, first_token={token_info.get('first_nonfinite_token')}, doc={token_info.get('first_nonfinite_doc')}+{token_info.get('offset_in_doc')})")
+        parts.append(
+            f"logits(nan={logits_stats.get('nan_count')}, inf={logits_stats.get('inf_count')}, first_token={token_info.get('first_nonfinite_token')}, doc={token_info.get('first_nonfinite_doc')}+{token_info.get('offset_in_doc')})"
+        )
     replay = report.get("replay_bisection") or {}
     if replay.get("replay_logits_finite") is True:
-        parts.append("replay_logits_finite=True (non-deterministic)")
+        parts.append("replay_logits_finite=True")
     elif replay.get("first_nonfinite_module"):
         mod = replay["first_nonfinite_module"]
-        parts.append(f"first_module={mod['module']} [{mod['class']}] (inputs_finite={mod['inputs_finite']}, params_finite={mod['params_finite']})")
+        parts.append(
+            f"first_module={mod['module']} [{mod['class']}] (inputs_finite={mod['inputs_finite']}, params_finite={mod['params_finite']})"
+        )
     elif replay.get("replay_error"):
         parts.append(f"replay_error={replay['replay_error']}")
     if report_path:
@@ -376,32 +423,38 @@ def check_microbatch_and_diagnose(
 
     local_error: str | None = None
     if local_reason is not None:
-        batch_summary = _summarize_batch(batch)
-        logits_stats = _tensor_stats(logits)
-        logits_location = _first_nonfinite_token(logits, batch_summary.get("total_lengths"))
-        report = {
-            "schema_version": 1,
-            "event": "non_finite_forward" if not logits_finite else "non_finite_loss",
-            "reason": local_reason,
-            "rank": rank,
-            "world_size": world_size,
-            "hostname": socket.gethostname(),
-            "gpu_uuid": _gpu_uuid(),
-            "step": step,
-            "rollout_id": rollout_id,
-            "microbatch_index": microbatch_index,
-            "num_microbatches": num_microbatches,
-            "logits_stats": logits_stats,
-            "logits_location": logits_location,
-            "loss_value": None if loss is None else repr(float(loss.detach().item())),
-            "batch": batch_summary,
-            "replay_bisection": replay_result,
-        }
-        paths = _persist_dump(getattr(args, "save", None), step, rank, microbatch_index, report, batch)
-        report["report_path"] = paths["report_path"]
-        report["batch_dump_path"] = paths["batch_path"]
-        logger.error("Core non-finite diagnostic: %s", json.dumps(report, sort_keys=True))
-        local_error = _format_concise_error(rank, local_reason, report, paths["report_path"])
+        # Keep report construction best-effort so every rank always reaches the
+        # final agreement gather even if an unexpected batch shape or I/O error occurs.
+        try:
+            batch_summary = _summarize_batch(batch)
+            logits_stats = _tensor_stats(logits)
+            logits_location = _first_nonfinite_token(logits, batch_summary.get("total_lengths"))
+            report = {
+                "schema_version": 1,
+                "event": "non_finite_forward" if not logits_finite else "non_finite_loss",
+                "reason": local_reason,
+                "rank": rank,
+                "world_size": world_size,
+                "hostname": socket.gethostname(),
+                "gpu_uuid": _gpu_uuid(),
+                "step": step,
+                "rollout_id": rollout_id,
+                "microbatch_index": microbatch_index,
+                "num_microbatches": num_microbatches,
+                "logits_stats": logits_stats,
+                "logits_location": logits_location,
+                "loss_value": None if loss is None else repr(float(loss.detach().item())),
+                "batch": batch_summary,
+                "replay_bisection": replay_result,
+            }
+            paths = _persist_dump(getattr(args, "save", None), step, rank, microbatch_index, report, batch)
+            report["report_path"] = paths["report_path"]
+            report["batch_dump_path"] = paths["batch_path"]
+            logger.error("Core non-finite diagnostic: %s", json.dumps(report, sort_keys=True))
+            local_error = _format_concise_error(rank, local_reason, report, paths["report_path"])
+        except Exception as exc:
+            logger.exception("Core non-finite diagnostic reporting failed on rank %d", rank)
+            local_error = f"rank {rank}: ValueError: {local_reason} | diagnostic_error={type(exc).__name__}: {exc}"
 
     errors = _all_gather_objects(local_error)
     raise RuntimeError("Core RL validation failed: " + "; ".join(err for err in errors if err))
