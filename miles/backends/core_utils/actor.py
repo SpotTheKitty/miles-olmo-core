@@ -17,6 +17,7 @@ from miles.backends.core_utils import checkpoint, contract, data, expert_schedul
 from miles.backends.core_utils import metrics as training_metrics
 from miles.backends.core_utils import (
     models,
+    nonfinite_forensics,
     observability,
     packing,
     performance,
@@ -477,6 +478,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                     ),
                 )
             metric_template = {}
+            microbatch_counter = {"index": 0}
 
             def objective(
                 module,
@@ -485,6 +487,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                 normalization=normalization,
                 readiness=readiness,
                 metric_template=metric_template,
+                microbatch_counter=microbatch_counter,
             ):
                 if "stopping_context" in batch:
                     loss, values = stopping.auxiliary_loss(
@@ -492,6 +495,8 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                     )
                     self._agree(lambda: self._validate_loss(loss))
                     return loss, values
+                mb_index = microbatch_counter["index"]
+                microbatch_counter["index"] = mb_index + 1
                 with stopping.capture_readiness(module.model, batch, readiness, self.args.context_parallel_size):
                     logits = self._forward(module, batch)
                 if capture:
@@ -501,7 +506,18 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                 )
                 if self.args.calculate_per_token_loss:
                     loss = normalization.scale_token_loss(loss)
-                self._agree(lambda: self._validate_loss(loss))
+                nonfinite_forensics.check_microbatch_and_diagnose(
+                    args=self.args,
+                    model=module.model,
+                    forward_fn=lambda: self._forward(module, batch),
+                    batch=batch,
+                    logits=logits,
+                    loss=loss,
+                    step=self.clock.completed_steps + 1,
+                    rollout_id=rollout_id,
+                    microbatch_index=mb_index,
+                    num_microbatches=count,
+                )
                 values = training_metrics.loss_metrics(metrics, loss)
                 if getattr(self.args.olmo_core, "forced_exit_positions", 0):
                     values.update({name: loss.detach().new_zeros(()) for name in stopping.METRICS})
