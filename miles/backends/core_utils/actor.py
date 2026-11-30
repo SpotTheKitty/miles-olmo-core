@@ -993,7 +993,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         # Every filesystem phase waits on the export group's longer timeout.
         export_group = self._export_gloo_group
         self._agree(lambda: self._prepare_hf_snapshot(target, token[0]) if rank == 0 else None, group=export_group)
-        shared = self._snapshot_shared(target, token)
+        shared = self._snapshot_shared(target, token, group=export_group)
         if rank == 0 and not shared:
             logger.warning("HF export: %s is not shared with every rank; rank 0 writes the whole model", target)
         plan = hf_snapshot.ShardPlan(dist.get_world_size() if shared else 1)
@@ -1012,12 +1012,11 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             raise
 
     @staticmethod
-    def _snapshot_shared(target, token):
+    def _snapshot_shared(target, token, *, group):
         """True only if every rank reads the probe rank 0 just wrote into the new directory.
 
         A path that merely exists on every node may still be a different directory on each.
         """
-        group = distributed_utils.get_gloo_group()
         dist.broadcast_object_list(token, src=0, group=group)
         seen = [None] * dist.get_world_size()
         dist.all_gather_object(seen, hf_snapshot.probe_matches(target, token[0]), group=group)
