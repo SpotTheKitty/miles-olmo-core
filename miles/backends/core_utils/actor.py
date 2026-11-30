@@ -53,8 +53,9 @@ from miles.utils.processing_utils import load_tokenizer
 
 logger = logger_utils.setup_logger(__name__)
 
-# Bounds the wait for the slowest rank's HF snapshot shard write. The default Gloo
-# timeout (30 min) killed training when a slow shared filesystem stretched one write.
+# Bounds the waits on HF snapshot filesystem work (directory setup, the slowest rank's
+# shard write, commit). The default Gloo timeout (30 min) killed training when a slow
+# shared filesystem stretched one write.
 HF_EXPORT_WRITE_TIMEOUT = timedelta(hours=2)
 
 
@@ -989,7 +990,9 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         target = Path(path)
         rank = dist.get_rank()
         token = [uuid.uuid4().hex if rank == 0 else None]
-        self._agree(lambda: self._prepare_hf_snapshot(target, token[0]) if rank == 0 else None)
+        # Every filesystem phase waits on the export group's longer timeout.
+        export_group = self._export_gloo_group
+        self._agree(lambda: self._prepare_hf_snapshot(target, token[0]) if rank == 0 else None, group=export_group)
         shared = self._snapshot_shared(target, token)
         if rank == 0 and not shared:
             logger.warning("HF export: %s is not shared with every rank; rank 0 writes the whole model", target)
@@ -998,12 +1001,9 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             self.train_module, self.hf_config, retain=lambda name, value: plan.assign(name, value) == rank
         )
         try:
-            # The slowest shard write bounds this wait, so it uses the export group's
-            # timeout instead of the default 30 minute Gloo timeout.
-            self._agree(
-                lambda: hf_snapshot.write_shard(target, plan, shard=rank, state=state), group=self._export_gloo_group
-            )
-            self._agree(lambda: hf_snapshot.commit(target) if rank == 0 else None)
+            # The slowest shard write bounds this wait.
+            self._agree(lambda: hf_snapshot.write_shard(target, plan, shard=rank, state=state), group=export_group)
+            self._agree(lambda: hf_snapshot.commit(target) if rank == 0 else None, group=export_group)
         except AgreedError:
             # Every rank has stopped writing, so rank 0 can remove the directory it created
             # instead of leaving partial shards to fill the filesystem.

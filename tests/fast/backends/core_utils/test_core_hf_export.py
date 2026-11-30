@@ -102,8 +102,9 @@ def _export_rank(rank, world_size, tmp_path, fail_rank, hidden_rank, hidden_exis
 
         result = {
             "written": written,
-            "write_group_is_export_group": agreed_groups[1] is worker._export_gloo_group,
-            "other_groups_default": agreed_groups[0] is None and agreed_groups[2:] in ([], [None]),
+            # Directory setup, shard writes and commit all wait on the export group's timeout.
+            "export_phases_use_export_group": all(group is worker._export_gloo_group for group in agreed_groups),
+            "export_phases": len(agreed_groups),
             "blocking": worker.consume_blocking_export_pause(),
         }
         (tmp_path / f"rank{rank}.json").write_text(json.dumps(result))
@@ -145,8 +146,8 @@ def test_every_rank_writes_its_own_shard_and_rank_zero_commits(tmp_path):
     assert shares[0] and shares[1] and not shares[0] & shares[1]
     assert shares[0] | shares[1] == set(state)
     for result in results:
-        assert result["write_group_is_export_group"]
-        assert result["other_groups_default"]
+        assert result["export_phases_use_export_group"]
+        assert result["export_phases"] == 3
         assert result["blocking"] is True
 
 
