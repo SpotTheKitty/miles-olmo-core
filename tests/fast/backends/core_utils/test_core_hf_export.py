@@ -251,6 +251,8 @@ def test_non_agreed_export_errors_still_stop_training(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="NCCL gather failed") as raised:
         worker.capture_evaluation_snapshot(49, tmp_path / "snapshot")
     assert not isinstance(raised.value, actor.AgreedError)
+    # Rank 0 removed the directory it created, so a later export can use the path.
+    assert not (tmp_path / "snapshot").exists()
 
 
 def test_export_write_timeout_exceeds_the_default_gloo_timeout():

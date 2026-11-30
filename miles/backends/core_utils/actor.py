@@ -997,9 +997,16 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         if rank == 0 and not shared:
             logger.warning("HF export: %s is not shared with every rank; rank 0 writes the whole model", target)
         plan = hf_snapshot.ShardPlan(dist.get_world_size() if shared else 1)
-        state = models.export_state(
-            self.train_module, self.hf_config, retain=lambda name, value: plan.assign(name, value) == rank
-        )
+        try:
+            state = models.export_state(
+                self.train_module, self.hf_config, retain=lambda name, value: plan.assign(name, value) == rank
+            )
+        except BaseException:
+            # The error still propagates (it is not agreed); rank 0 only removes the
+            # directory it created, a local action, so a later export can use the path.
+            if rank == 0:
+                _remove_failed_snapshot(target)
+            raise
         try:
             # The slowest shard write bounds this wait.
             self._agree(lambda: hf_snapshot.write_shard(target, plan, shard=rank, state=state), group=export_group)
