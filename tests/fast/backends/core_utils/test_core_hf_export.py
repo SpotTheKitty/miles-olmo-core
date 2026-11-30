@@ -1,0 +1,179 @@
+"""Core trainer HF snapshot export across real Gloo ranks."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors import safe_open
+from torch import distributed as dist
+from torch import multiprocessing as mp
+from torch.distributed.distributed_c10d import default_pg_timeout
+
+pytest.importorskip("olmo_core")
+
+from miles.backends.core_utils import actor, hf_snapshot, models
+from miles.utils import distributed_utils
+from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
+
+
+def _state():
+    torch.manual_seed(0)
+    return {
+        "model.embed_tokens.weight": torch.randn(32, 8, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(8, 8, dtype=torch.bfloat16),
+        "model.layers.0.linear_attn.A_log": torch.randn(4, dtype=torch.float32),
+        "model.norm.weight": torch.ones(8, dtype=torch.bfloat16),
+        "lm_head.weight": torch.randn(32, 8, dtype=torch.bfloat16),
+    }
+
+
+def _worker(tmp_path):
+    worker = object.__new__(actor.OLMoCoreTrainRayActor)
+    worker.args = SimpleNamespace(hf_checkpoint=str(tmp_path / "base"))
+    worker.train_module = object()
+    worker.hf_config = object()
+    worker.clock = SimpleNamespace(completed_steps=50)
+    return worker
+
+
+def _patch_exports(monkeypatch, written):
+    def iter_export_state(module, hf):
+        # Like the collective export: every rank sees every full tensor in the same order.
+        yield from _state().items()
+
+    def write_shard(target, plan, *, shard, state):
+        written.append(sorted(state))
+        return original_write_shard(target, plan, shard=shard, state=state)
+
+    original_write_shard = hf_snapshot.write_shard
+    monkeypatch.setattr(models, "iter_export_state", iter_export_state)
+    monkeypatch.setattr(models, "save_hf_config", lambda hf, path: (path / "config.json").write_text("{}"))
+    monkeypatch.setattr(
+        actor,
+        "load_tokenizer",
+        lambda path: SimpleNamespace(
+            save_pretrained=lambda target: (Path(target) / "tokenizer.json").write_text("{}")
+        ),
+    )
+    monkeypatch.setattr(hf_snapshot, "write_shard", write_shard)
+
+
+def _single_rank(monkeypatch):
+    monkeypatch.setattr(actor.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(actor.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(actor.dist, "broadcast_object_list", lambda objects, src=0: None)
+    monkeypatch.setattr(
+        actor.dist, "all_gather_object", lambda errors, error, group=None: errors.__setitem__(0, error)
+    )
+    monkeypatch.setattr(distributed_utils, "get_gloo_group", lambda: None)
+
+
+def _export_rank(rank, world_size, tmp_path, fail_rank):
+    monkeypatch = pytest.MonkeyPatch()
+    dist.init_process_group(
+        backend="gloo", store=dist.FileStore(str(tmp_path / "store"), world_size), rank=rank, world_size=world_size
+    )
+    try:
+        distributed_utils.init_gloo_group()
+        worker = _worker(tmp_path)
+        worker._export_gloo_group = dist.new_group(backend="gloo", timeout=actor.HF_EXPORT_WRITE_TIMEOUT)
+        written, agreed_groups = [], []
+        _patch_exports(monkeypatch, written)
+        if rank == fail_rank:
+            monkeypatch.setattr(
+                hf_snapshot, "write_shard", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full"))
+            )
+        agree = worker._agree
+        worker._agree = lambda operation, *, group=None: agreed_groups.append(group) or agree(operation, group=group)
+        (tmp_path / "base").mkdir(exist_ok=True)
+
+        worker.capture_evaluation_snapshot(49, tmp_path / "snapshot")
+
+        result = {
+            "written": written,
+            "write_group_is_export_group": agreed_groups[1] is worker._export_gloo_group,
+            "other_groups_default": agreed_groups[0] is None and agreed_groups[2:] in ([], [None]),
+            "blocking": worker.consume_blocking_export_pause(),
+        }
+        (tmp_path / f"rank{rank}.json").write_text(json.dumps(result))
+    finally:
+        monkeypatch.undo()
+        dist.destroy_process_group()
+
+
+def _run(tmp_path, *, world_size=2, fail_rank=-1):
+    mp.spawn(_export_rank, args=(world_size, tmp_path, fail_rank), nprocs=world_size, join=True)
+    return [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(world_size)]
+
+
+def test_every_rank_writes_its_own_shard_and_rank_zero_commits(tmp_path):
+    results = _run(tmp_path)
+    target = tmp_path / "snapshot"
+
+    assert (target / HF_EXPORT_COMPLETE_MARKER).is_file()
+    assert (target / "config.json").is_file() and (target / "tokenizer.json").is_file()
+    assert sorted(path.name for path in target.glob("*.safetensors")) == [
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ]
+    index = json.loads((target / hf_snapshot.INDEX_NAME).read_text())
+    state = _state()
+    assert index["weight_map"].keys() == state.keys()
+    for name, file_name in index["weight_map"].items():
+        with safe_open(target / file_name, framework="pt", device="cpu") as source:
+            torch.testing.assert_close(source.get_tensor(name), state[name], rtol=0, atol=0)
+
+    # Each rank kept only its own share in host memory, and the shares cover the model once.
+    shares = [set(result["written"][0]) for result in results]
+    assert shares[0] and shares[1] and not shares[0] & shares[1]
+    assert shares[0] | shares[1] == set(state)
+    for result in results:
+        assert result["write_group_is_export_group"]
+        assert result["other_groups_default"]
+        assert result["blocking"] is True
+
+
+def test_a_failed_shard_write_is_an_evaluation_gap_on_every_rank(tmp_path):
+    results = _run(tmp_path, fail_rank=1)
+    target = tmp_path / "snapshot"
+
+    # Both ranks returned from capture_evaluation_snapshot; the snapshot is never committed.
+    assert not (target / HF_EXPORT_COMPLETE_MARKER).exists()
+    assert (target / "model-00001-of-00002.safetensors").is_file()
+    assert [result["blocking"] for result in results] == [True, True]
+
+
+def test_direct_export_still_raises_agreed_failures(tmp_path, monkeypatch):
+    _patch_exports(monkeypatch, [])
+    worker = _worker(tmp_path)
+    worker._export_gloo_group = None
+    _single_rank(monkeypatch)
+    (tmp_path / "base").mkdir()
+    (tmp_path / "snapshot").mkdir()
+
+    # An existing directory is refused before any collective export starts.
+    with pytest.raises(actor.AgreedError, match="FileExistsError"):
+        worker.export_hf(49, str(tmp_path / "snapshot"))
+
+
+def test_non_agreed_export_errors_still_stop_training(tmp_path, monkeypatch):
+    _patch_exports(monkeypatch, [])
+    worker = _worker(tmp_path)
+    worker._export_gloo_group = None
+    _single_rank(monkeypatch)
+
+    def broken_collective(module, hf):
+        raise RuntimeError("NCCL gather failed")
+        yield
+
+    monkeypatch.setattr(models, "iter_export_state", broken_collective)
+    (tmp_path / "base").mkdir()
+    with pytest.raises(RuntimeError, match="NCCL gather failed") as raised:
+        worker.capture_evaluation_snapshot(49, tmp_path / "snapshot")
+    assert not isinstance(raised.value, actor.AgreedError)
+
+
+def test_export_write_timeout_exceeds_the_default_gloo_timeout():
+    assert actor.HF_EXPORT_WRITE_TIMEOUT > default_pg_timeout

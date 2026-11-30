@@ -127,10 +127,13 @@ def iter_export_state(module, hf, *, stream_moe=True, fused_experts=False):
 
 
 def export_state(module, hf, *, retain=True):
-    """Consume every collective export on all ranks; retain CPU weights only where needed."""
+    """Consume every collective export on all ranks; retain CPU weights only where needed.
+
+    ``retain`` is a bool or a ``(name, value) -> bool`` predicate called for every tensor.
+    """
     state = {}
     for name, value in iter_export_state(module, hf):
-        if retain:
+        if retain(name, value) if callable(retain) else retain:
             state[name] = value.detach().cpu()
     return state
 
