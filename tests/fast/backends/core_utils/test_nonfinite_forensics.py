@@ -11,6 +11,7 @@ import torch
 from torch import nn
 
 from miles.backends.core_utils import nonfinite_forensics
+from miles.backends.training_utils.loss.hub import corrections
 
 
 class _NaNBlock(nn.Module):
@@ -238,3 +239,58 @@ def test_finite_logits_nonfinite_loss_reports_loss_failure(tmp_path):
     assert report["logits_stats"]["finite"] is True
     assert report["loss_value"] == "nan"
     assert Path(report["report_path"]).is_file()
+
+
+@pytest.mark.parametrize("fn", [corrections.vanilla_tis_function, corrections.icepop_function])
+def test_tis_corrections_mask_excluded_tokens_before_multiplying_pg_loss(fn):
+    args = SimpleNamespace(tis_clip_low=0.0, tis_clip=2.0, qkv_format="thd")
+    pg_loss = torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
+    # Token 1 is excluded (loss_mask=0) with non-finite log-ratio (-inf - -inf = nan).
+    train_log_probs = [torch.tensor([-0.5, float("-inf"), -0.2])]
+    rollout_log_probs = [torch.tensor([-0.5, float("-inf"), -0.2])]
+    loss_masks = [torch.tensor([1.0, 0.0, 1.0])]
+
+    weighted, masks, metrics = fn(
+        args,
+        pg_loss=pg_loss,
+        train_log_probs=train_log_probs,
+        rollout_log_probs=rollout_log_probs,
+        loss_masks=loss_masks,
+    )
+    assert masks is loss_masks
+    total = (weighted * loss_masks[0]).sum()
+    assert bool(torch.isfinite(total))
+    assert float(total.item()) == pytest.approx(4.0)
+    total.backward()
+    assert bool(torch.isfinite(pg_loss.grad).all())
+    assert pg_loss.grad.tolist() == pytest.approx([1.0, 0.0, 1.0])
+    for name, value in metrics.items():
+        assert bool(torch.isfinite(value).all()), f"metric {name} poisoned by excluded token"
+
+
+def test_forensics_distinguishes_active_vs_excluded_token_finiteness(tmp_path):
+    model = _ToyModel(inject_nan=False)
+    x = torch.randn(1, 7, 4)
+    logits = model(x)
+    batch = _sample_batch()
+    batch["loss_masks"] = [torch.tensor([1.0, 0.0]), torch.tensor([1.0, 1.0])]
+    batch["rollout_log_probs"] = [torch.tensor([-1.0, float("nan")]), torch.tensor([-0.8, -0.9])]
+    batch["training_log_probs"] = [torch.tensor([-1.0, -1.1]), torch.tensor([-0.8, -0.9])]
+
+    with pytest.raises(RuntimeError, match="Non-finite policy loss"):
+        nonfinite_forensics.check_microbatch_and_diagnose(
+            args=SimpleNamespace(save=str(tmp_path)),
+            model=model,
+            forward_fn=lambda: model(x),
+            batch=batch,
+            logits=logits,
+            loss=torch.tensor(float("nan")),
+            step=9,
+            rollout_id=8,
+            microbatch_index=0,
+            num_microbatches=1,
+        )
+
+    report = json.loads((tmp_path / "nonfinite-dumps" / "step-000009-rank-00-mb-00.json").read_text())
+    assert report["batch"]["rollout_log_probs_by_mask"] == {"active_finite": True, "excluded_finite": False}
+    assert report["batch"]["training_log_probs_by_mask"] == {"active_finite": True, "excluded_finite": True}

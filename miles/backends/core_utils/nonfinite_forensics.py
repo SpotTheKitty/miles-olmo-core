@@ -161,6 +161,30 @@ def _cpu_clone(value: Any) -> Any:
     return value
 
 
+def _masked_finiteness(values: Any, masks: Any) -> dict[str, bool | None]:
+    if values is None or masks is None:
+        return {"active_finite": None, "excluded_finite": None}
+    if not isinstance(values, (list, tuple)) or not isinstance(masks, (list, tuple)) or len(values) != len(masks):
+        return {"active_finite": None, "excluded_finite": None}
+    active_ok = True
+    excluded_ok = True
+    saw_excluded = False
+    for val, mask in zip(values, masks, strict=True):
+        vt = torch.as_tensor(val).detach()
+        mt = torch.as_tensor(mask, device=vt.device).detach().bool()
+        if vt.shape != mt.shape:
+            return {"active_finite": None, "excluded_finite": None}
+        if bool(mt.any()):
+            active_ok = active_ok and _is_finite_zero_alloc(vt[mt])
+        if bool((~mt).any()):
+            saw_excluded = True
+            excluded_ok = excluded_ok and _is_finite_zero_alloc(vt[~mt])
+    return {
+        "active_finite": active_ok,
+        "excluded_finite": excluded_ok if saw_excluded else True,
+    }
+
+
 def _summarize_batch(batch: dict[str, Any]) -> dict[str, Any]:
     doc_lens = batch.get("doc_lens")
     if isinstance(doc_lens, torch.Tensor):
@@ -175,6 +199,7 @@ def _summarize_batch(batch: dict[str, Any]) -> dict[str, Any]:
         behavior_versions = sorted(set(data.policy_versions(batch)))
     except Exception:
         behavior_versions = None
+    loss_masks = batch.get("loss_masks")
     return {
         "tokens_shape": list(batch["tokens"].shape) if isinstance(batch.get("tokens"), torch.Tensor) else None,
         "doc_lens": doc_lens_list,
@@ -183,8 +208,11 @@ def _summarize_batch(batch: dict[str, Any]) -> dict[str, Any]:
         "response_lengths": response_lengths,
         "behavior_versions": behavior_versions,
         "rollout_log_probs_finite": _list_finite(batch.get("rollout_log_probs")),
+        "rollout_log_probs_by_mask": _masked_finiteness(batch.get("rollout_log_probs"), loss_masks),
+        "training_log_probs_by_mask": _masked_finiteness(batch.get("training_log_probs"), loss_masks),
         "advantages_finite": _list_finite(batch.get("advantages")),
-        "loss_masks_finite": _list_finite(batch.get("loss_masks")),
+        "advantages_by_mask": _masked_finiteness(batch.get("advantages"), loss_masks),
+        "loss_masks_finite": _list_finite(loss_masks),
     }
 
 
