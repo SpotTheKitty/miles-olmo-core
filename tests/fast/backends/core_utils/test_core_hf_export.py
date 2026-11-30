@@ -63,14 +63,14 @@ def _patch_exports(monkeypatch, written):
 def _single_rank(monkeypatch):
     monkeypatch.setattr(actor.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(actor.dist, "get_world_size", lambda: 1)
-    monkeypatch.setattr(actor.dist, "broadcast_object_list", lambda objects, src=0: None)
+    monkeypatch.setattr(actor.dist, "broadcast_object_list", lambda objects, src=0, group=None: None)
     monkeypatch.setattr(
         actor.dist, "all_gather_object", lambda errors, error, group=None: errors.__setitem__(0, error)
     )
     monkeypatch.setattr(distributed_utils, "get_gloo_group", lambda: None)
 
 
-def _export_rank(rank, world_size, tmp_path, fail_rank, hidden_rank):
+def _export_rank(rank, world_size, tmp_path, fail_rank, hidden_rank, hidden_exists):
     monkeypatch = pytest.MonkeyPatch()
     dist.init_process_group(
         backend="gloo", store=dist.FileStore(str(tmp_path / "store"), world_size), rank=rank, world_size=world_size
@@ -86,8 +86,12 @@ def _export_rank(rank, world_size, tmp_path, fail_rank, hidden_rank):
                 hf_snapshot, "write_shard", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full"))
             )
         if rank == hidden_rank:
-            # The snapshot path is local to another node, so this rank cannot see it.
-            monkeypatch.setattr(hf_snapshot, "directory_visible", lambda target: False)
+            # The same pathname is a different (empty or absent) directory on this node.
+            elsewhere = tmp_path / f"node-local-{rank}" / "snapshot"
+            if hidden_exists:
+                elsewhere.mkdir(parents=True)
+            probe_matches = hf_snapshot.probe_matches
+            monkeypatch.setattr(hf_snapshot, "probe_matches", lambda target, token: probe_matches(elsewhere, token))
         agree = worker._agree
         worker._agree = lambda operation, *, group=None: agreed_groups.append(group) or agree(operation, group=group)
         (tmp_path / "base").mkdir(exist_ok=True)
@@ -106,8 +110,13 @@ def _export_rank(rank, world_size, tmp_path, fail_rank, hidden_rank):
         dist.destroy_process_group()
 
 
-def _run(tmp_path, *, world_size=2, fail_rank=-1, hidden_rank=-1):
-    mp.spawn(_export_rank, args=(world_size, tmp_path, fail_rank, hidden_rank), nprocs=world_size, join=True)
+def _run(tmp_path, *, world_size=2, fail_rank=-1, hidden_rank=-1, hidden_exists=False):
+    mp.spawn(
+        _export_rank,
+        args=(world_size, tmp_path, fail_rank, hidden_rank, hidden_exists),
+        nprocs=world_size,
+        join=True,
+    )
     return [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(world_size)]
 
 
@@ -116,6 +125,7 @@ def test_every_rank_writes_its_own_shard_and_rank_zero_commits(tmp_path):
     target = tmp_path / "snapshot"
 
     assert (target / HF_EXPORT_COMPLETE_MARKER).is_file()
+    assert not (target / hf_snapshot.PROBE_NAME).exists()
     assert (target / "config.json").is_file() and (target / "tokenizer.json").is_file()
     assert sorted(path.name for path in target.glob("*.safetensors")) == [
         "model-00001-of-00002.safetensors",
@@ -149,8 +159,11 @@ def test_a_failed_shard_write_is_an_evaluation_gap_on_every_rank(tmp_path):
     assert [result["blocking"] for result in results] == [True, True]
 
 
-def test_a_path_other_ranks_cannot_see_falls_back_to_a_rank_zero_writer(tmp_path):
-    results = _run(tmp_path, hidden_rank=1)
+@pytest.mark.parametrize("hidden_exists", [False, True], ids=["absent", "same-path-other-directory"])
+def test_a_directory_other_ranks_do_not_share_falls_back_to_a_rank_zero_writer(tmp_path, hidden_exists):
+    results = _run(tmp_path, hidden_rank=1, hidden_exists=hidden_exists)
+    if hidden_exists:
+        assert list((tmp_path / "node-local-1" / "snapshot").iterdir()) == []
     target = tmp_path / "snapshot"
 
     assert (target / HF_EXPORT_COMPLETE_MARKER).is_file()

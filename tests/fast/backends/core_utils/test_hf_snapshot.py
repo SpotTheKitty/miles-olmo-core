@@ -172,3 +172,22 @@ def test_rank_without_tensors_writes_nothing_and_empty_export_fails(tmp_path):
     assert list(tmp_path.iterdir()) == []
     with pytest.raises(RuntimeError, match="no weights"):
         hf_snapshot.write_shard(tmp_path, hf_snapshot.ShardPlan(2), shard=0, state={})
+
+
+def test_probe_matches_only_the_directory_rank_zero_created(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    hf_snapshot.write_probe(shared, "token-a")
+    assert hf_snapshot.probe_matches(shared, "token-a")
+    assert not hf_snapshot.probe_matches(shared, "token-b")
+    other = tmp_path / "other-node"
+    other.mkdir()
+    assert not hf_snapshot.probe_matches(other, "token-a")
+    assert not hf_snapshot.probe_matches(tmp_path / "absent", "token-a")
+
+
+def test_commit_removes_the_probe_then_marks_complete(tmp_path):
+    hf_snapshot.write_probe(tmp_path, "token")
+    hf_snapshot.commit(tmp_path)
+    assert not (tmp_path / hf_snapshot.PROBE_NAME).exists()
+    assert (tmp_path / ".complete").is_file()

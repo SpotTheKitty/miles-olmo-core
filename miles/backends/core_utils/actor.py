@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import time
+import uuid
 from datetime import timedelta
 from pathlib import Path
 from typing import cast
@@ -979,14 +980,11 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         """
         target = Path(path)
         rank = dist.get_rank()
-        self._agree(lambda: self._prepare_hf_snapshot(target) if rank == 0 else None)
-        visible = [None] * dist.get_world_size()
-        dist.all_gather_object(
-            visible, hf_snapshot.directory_visible(target), group=distributed_utils.get_gloo_group()
-        )
-        shared = all(visible)
+        token = [uuid.uuid4().hex if rank == 0 else None]
+        self._agree(lambda: self._prepare_hf_snapshot(target, token[0]) if rank == 0 else None)
+        shared = self._snapshot_shared(target, token)
         if rank == 0 and not shared:
-            logger.warning("HF export: %s is not visible on every rank; rank 0 writes the whole model", target)
+            logger.warning("HF export: %s is not shared with every rank; rank 0 writes the whole model", target)
         plan = hf_snapshot.ShardPlan(dist.get_world_size() if shared else 1)
         state = models.export_state(
             self.train_module, self.hf_config, retain=lambda name, value: plan.assign(name, value) == rank
@@ -997,7 +995,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             self._agree(
                 lambda: hf_snapshot.write_shard(target, plan, shard=rank, state=state), group=self._export_gloo_group
             )
-            self._agree(lambda: (target / HF_EXPORT_COMPLETE_MARKER).touch() if rank == 0 else None)
+            self._agree(lambda: hf_snapshot.commit(target) if rank == 0 else None)
         except AgreedError:
             # Every rank has stopped writing, so rank 0 can remove the directory it created
             # instead of leaving partial shards to fill the filesystem.
@@ -1005,9 +1003,22 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                 shutil.rmtree(target, ignore_errors=True)
             raise
 
-    def _prepare_hf_snapshot(self, target):
+    @staticmethod
+    def _snapshot_shared(target, token):
+        """True only if every rank reads the probe rank 0 just wrote into the new directory.
+
+        A path that merely exists on every node may still be a different directory on each.
+        """
+        group = distributed_utils.get_gloo_group()
+        dist.broadcast_object_list(token, src=0, group=group)
+        seen = [None] * dist.get_world_size()
+        dist.all_gather_object(seen, hf_snapshot.probe_matches(target, token[0]), group=group)
+        return all(seen)
+
+    def _prepare_hf_snapshot(self, target, token):
         target.mkdir(parents=True, exist_ok=False)
         try:
+            hf_snapshot.write_probe(target, token)
             models.save_hf_config(self.hf_config, target)
             load_tokenizer(self.args.hf_checkpoint).save_pretrained(target)
             for name in ("chat_template.jinja", "generation_config.json"):

@@ -14,7 +14,10 @@ from pathlib import Path
 import torch
 from safetensors import torch as safetensors_torch
 
+from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
+
 INDEX_NAME = "model.safetensors.index.json"
+PROBE_NAME = ".export-probe"
 
 
 class ShardPlan:
@@ -62,7 +65,7 @@ def write_shard(target: Path, plan: ShardPlan, *, shard: int, state: Mapping[str
     file_name = plan.file_names().get(shard)
     if file_name is None and shard != 0:
         return
-    if not directory_visible(target):
+    if not target.is_dir():
         raise FileNotFoundError(f"Snapshot directory {target} is not visible on this rank")
     if file_name is not None:
         safetensors_torch.save_file(_owned_tensors(state), target / file_name, metadata={"format": "pt"})
@@ -73,8 +76,22 @@ def write_shard(target: Path, plan: ShardPlan, *, shard: int, state: Mapping[str
         (target / INDEX_NAME).write_text(json.dumps(index, indent=2) + "\n")
 
 
-def directory_visible(target: Path) -> bool:
-    return target.is_dir()
+def write_probe(target: Path, token: str) -> None:
+    (target / PROBE_NAME).write_text(token)
+
+
+def probe_matches(target: Path, token: str) -> bool:
+    """Whether this rank sees rank 0's probe, i.e. the same directory rank 0 created."""
+    try:
+        return (target / PROBE_NAME).read_text() == token
+    except OSError:
+        return False
+
+
+def commit(target: Path) -> None:
+    """Remove the probe and mark the snapshot complete; call after every shard is written."""
+    (target / PROBE_NAME).unlink(missing_ok=True)
+    (target / HF_EXPORT_COMPLETE_MARKER).touch()
 
 
 def _owned_tensors(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
