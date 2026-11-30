@@ -254,3 +254,11 @@ def test_non_agreed_export_errors_still_stop_training(tmp_path, monkeypatch):
 
 def test_export_write_timeout_exceeds_the_default_gloo_timeout():
     assert actor.HF_EXPORT_WRITE_TIMEOUT > default_pg_timeout
+
+
+def test_a_failed_cleanup_is_logged_with_its_path(tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(actor.shutil, "rmtree", lambda path: (_ for _ in ()).throw(PermissionError("read-only")))
+    monkeypatch.setattr(actor.logger, "warning", lambda message, *args: warnings.append(message % args))
+    actor._remove_failed_snapshot(tmp_path / "snapshot")
+    assert warnings == [f"Could not remove failed HF snapshot {tmp_path / 'snapshot'}: read-only"]

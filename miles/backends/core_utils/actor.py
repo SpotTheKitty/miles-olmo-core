@@ -58,6 +58,14 @@ logger = logger_utils.setup_logger(__name__)
 HF_EXPORT_WRITE_TIMEOUT = timedelta(hours=2)
 
 
+def _remove_failed_snapshot(target):
+    try:
+        shutil.rmtree(target)
+    except OSError as error:
+        # A leftover directory makes later captures at this path skip the export.
+        logger.warning("Could not remove failed HF snapshot %s: %s", target, error)
+
+
 class AgreedError(RuntimeError):
     """A failure every rank observed at the same agreement point."""
 
@@ -1000,7 +1008,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             # Every rank has stopped writing, so rank 0 can remove the directory it created
             # instead of leaving partial shards to fill the filesystem.
             if rank == 0:
-                shutil.rmtree(target, ignore_errors=True)
+                _remove_failed_snapshot(target)
             raise
 
     @staticmethod
@@ -1027,7 +1035,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                     shutil.copyfile(source, target / name)
         except Exception:
             # Remove only the directory created here, so a later export can retry the path.
-            shutil.rmtree(target, ignore_errors=True)
+            _remove_failed_snapshot(target)
             raise
 
     def sleep(self, tags=None):
