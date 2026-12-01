@@ -1,6 +1,7 @@
 """Stable model API shared by the MILES actor and both Core trainer backends."""
 
 import json
+import shutil
 from contextlib import nullcontext
 from importlib import import_module
 from pathlib import Path
@@ -11,6 +12,7 @@ import transformers
 from olmo_core import config as core_config
 from olmo_core.nn import transformer
 from olmo_core.nn.transformer import config as transformer_config
+from transformers.dynamic_module_utils import get_relative_import_files
 
 from miles.backends.core_utils import router_objective
 from miles.backends.core_utils.timing import startup_stage
@@ -161,8 +163,63 @@ def replay_context(module, batch, *, enabled):
     return _module_backend(module).replay_context(module, batch)
 
 
-def save_hf_config(hf, path):
+def _local_auto_map_modules(auto_map: Any) -> list[str]:
+    """Return local Python module stems referenced by a HF config's auto_map."""
+    if not isinstance(auto_map, dict):
+        return []
+    modules: list[str] = []
+    seen: set[str] = set()
+    for value in auto_map.values():
+        entries = value if isinstance(value, (list, tuple)) else [value]
+        for entry in entries:
+            # Skip Hub remote references ("org/repo--module.Class") and bare names.
+            if not isinstance(entry, str) or "--" in entry or "." not in entry:
+                continue
+            module = entry.split(".", 1)[0]
+            if module and module not in seen:
+                seen.add(module)
+                modules.append(module)
+    return modules
+
+
+def _ensure_auto_map_modules(path: Path, source: str | Path | None = None) -> None:
+    """Copy any missing local auto_map modules from source and fail if any remain absent."""
+    config_file = path / "config.json"
+    if not config_file.is_file():
+        return
+    auto_map = json.loads(config_file.read_text()).get("auto_map")
+    required = _local_auto_map_modules(auto_map)
+    if not required:
+        return
+    source_dir = Path(source) if source is not None else None
+    missing: list[str] = []
+    for module in required:
+        filename = f"{module}.py"
+        target_file = path / filename
+        if target_file.is_file():
+            continue
+        if source_dir is not None and (source_dir / filename).is_file():
+            source_file = source_dir / filename
+            shutil.copy2(source_file, target_file)
+            for needed in get_relative_import_files(str(source_file)):
+                needed_path = Path(needed)
+                needed_target = path / needed_path.name
+                if needed_path.is_file() and not needed_target.exists():
+                    shutil.copy2(needed_path, needed_target)
+            continue
+        missing.append(filename)
+    if missing:
+        raise FileNotFoundError(
+            f"Exported HF config at {path} references auto_map module(s) that are missing: {', '.join(missing)}"
+        )
+
+
+def save_hf_config(hf, path, *, source=None):
+    target = Path(path)
     if hf.model_type == "olmo3":
-        _backend("standard").save_hf_config(hf, path)
+        _backend("standard").save_hf_config(hf, target)
+    elif hf.model_type == "olmo3moe":
+        _backend("moe").save_hf_config(hf, target)
     else:
-        hf.save_pretrained(path)
+        hf.save_pretrained(target)
+    _ensure_auto_map_modules(target, source=source)

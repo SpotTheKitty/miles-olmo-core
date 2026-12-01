@@ -1034,7 +1034,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         target.mkdir(parents=True, exist_ok=False)
         try:
             hf_snapshot.write_probe(target, token)
-            models.save_hf_config(self.hf_config, target)
+            models.save_hf_config(self.hf_config, target, source=self.args.hf_checkpoint)
             load_tokenizer(self.args.hf_checkpoint).save_pretrained(target)
             for name in ("chat_template.jinja", "generation_config.json"):
                 source = Path(self.args.hf_checkpoint) / name
