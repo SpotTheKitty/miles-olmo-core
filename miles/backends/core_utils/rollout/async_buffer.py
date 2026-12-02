@@ -9,7 +9,7 @@ from miles.backends.core_utils.publication import policy_refresh
 from miles.backends.core_utils.rollout.queue_metrics import QueueMetrics
 from miles.ray.rollout.train_data_conversion import excluded_from_reward_baseline
 from miles.rollout.filter_hub.base_types import call_dynamic_filter, iter_samples
-from miles.rollout.filter_hub.common_filters import apply_missing_reward_filter
+from miles.rollout.filter_hub.common_filters import apply_aborted_filter, apply_missing_reward_filter
 from miles.rollout.fully_async_data_buffer import DefaultDataBuffer
 from miles.utils.function_registry import load_function
 from miles.utils.types import Sample
@@ -55,6 +55,7 @@ class MeasuredDataBuffer(DefaultDataBuffer):
             group = baseline_members(item.group)
             output = apply_missing_reward_filter(self._args, group)
             if output.keep:
+                self._metric_gatherer.on_group_before_dynamic_filter(self._args, group)
                 output = call_dynamic_filter(self._group_filter, self._args, group)
             if self._records is not None:
                 self._records.record_group(
@@ -67,9 +68,14 @@ class MeasuredDataBuffer(DefaultDataBuffer):
         return True
 
     def _preput_filter(self, input):
-        # The pre-filter reward metric counts the members present, not dummies.
-        group = baseline_members(input.group)
-        return super()._preput_filter(input if group is input.group else replace(input, group=group))
+        # Missing-reward filtering, unfiltered reward accounting, and dynamic filtering
+        # already ran in put() so intentional drops can return False without double-counting.
+        output = apply_aborted_filter(self._args, input.group)
+        if not output.keep:
+            self._metric_aborted_groups += 1
+            self._unused_handler_fn(input.prompt_group)
+            return False
+        return True
 
     def on_dequeue(self, entry, *, staleness, accepted):
         if self._records is not None:
