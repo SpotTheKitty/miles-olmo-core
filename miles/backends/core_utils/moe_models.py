@@ -1,16 +1,20 @@
 """Specialized OLMoDDP MoE training and Core-owned HF weight interchange."""
 
+import copy
+from pathlib import Path
+
 import torch
 from olmo_core import config as core_config
 from olmo_core.distributed.parallel import DataParallelType
 from olmo_core.nn import attention
 from olmo_core.nn.hf import config as hf_config_utils
 from olmo_core.nn.moe.v2 import olmo3, replay
+from olmo_core.nn.moe.v2.hf.configuration_olmo3moe import Olmo3MoeConfig
 from olmo_core.nn.moe.v2.hf.modeling_olmo3moe import Olmo3MoeForCausalLM
 from olmo_core.optim import OLMoDDPOptimizerConfig
 from olmo_core.train.train_module import transformer as train_transformer
 from olmo_core.train.train_module.transformer import config as train_config
-from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from transformers.dynamic_module_utils import custom_object_save, get_class_from_dynamic_module
 
 from miles.backends.core_utils import data, fla_compat, fla_conv_compat
 from miles.backends.core_utils.timing import startup_stage
@@ -19,6 +23,26 @@ from miles.backends.core_utils.weight_dtypes import KDA_FP32_WEIGHTS
 
 def register_hf_classes():
     hf_config_utils._register_olmo3moe_auto_classes()
+
+
+def save_hf_config(hf, path):
+    """Save HF config plus bundled dynamic model code for olmo3moe exports."""
+    register_hf_classes()
+    export_config = copy.deepcopy(hf)
+    auto_map = dict(getattr(export_config, "auto_map", None) or {})
+    auto_map["AutoConfig"] = f"{Olmo3MoeConfig.__module__.rsplit('.', 1)[-1]}.{Olmo3MoeConfig.__name__}"
+    auto_map["AutoModelForCausalLM"] = (
+        f"{Olmo3MoeForCausalLM.__module__.rsplit('.', 1)[-1]}.{Olmo3MoeForCausalLM.__name__}"
+    )
+    export_config.auto_map = auto_map
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    export_config.save_pretrained(path)
+    # PretrainedConfig.save_pretrained only bundles the config module. Bundle
+    # Olmo3MoeForCausalLM (and its relative imports such as moe_numerics.py and
+    # configuration_olmo3moe.py) second so every exported .py file comes from
+    # the same olmo_core package that produced model.safetensors.
+    custom_object_save(Olmo3MoeForCausalLM, path)
 
 
 def load_kda_hf_model(source, config):

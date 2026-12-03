@@ -49,7 +49,9 @@ def _patch_exports(monkeypatch, written):
 
     original_write_shard = hf_snapshot.write_shard
     monkeypatch.setattr(models, "iter_export_state", iter_export_state)
-    monkeypatch.setattr(models, "save_hf_config", lambda hf, path: (path / "config.json").write_text("{}"))
+    monkeypatch.setattr(
+        models, "save_hf_config", lambda hf, path, *, source=None: (path / "config.json").write_text("{}")
+    )
     monkeypatch.setattr(
         actor,
         "load_tokenizer",
@@ -190,7 +192,7 @@ def test_a_failed_metadata_write_removes_the_new_directory_so_the_export_can_ret
     (tmp_path / "base").mkdir()
     saved = models.save_hf_config
 
-    def failing_config(hf, path):
+    def failing_config(hf, path, *, source=None):
         raise OSError("quota exceeded")
 
     monkeypatch.setattr(models, "save_hf_config", failing_config)
