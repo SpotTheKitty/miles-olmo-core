@@ -5,15 +5,16 @@ import json
 import os
 import shutil
 import time
+import uuid
+from datetime import timedelta
 from pathlib import Path
 from typing import cast
 
 import ray
 import torch
-from safetensors import torch as safetensors_torch
 from torch import distributed as dist
 
-from miles.backends.core_utils import checkpoint, contract, data, expert_schedule, layer_profile
+from miles.backends.core_utils import checkpoint, contract, data, expert_schedule, hf_snapshot, layer_profile
 from miles.backends.core_utils import metrics as training_metrics
 from miles.backends.core_utils import (
     models,
@@ -52,6 +53,23 @@ from miles.utils.processing_utils import load_tokenizer
 
 logger = logger_utils.setup_logger(__name__)
 
+# Bounds the waits on HF snapshot filesystem work (directory setup, the slowest rank's
+# shard write, commit). The default Gloo timeout (30 min) killed training when a slow
+# shared filesystem stretched one write.
+HF_EXPORT_WRITE_TIMEOUT = timedelta(hours=2)
+
+
+def _remove_failed_snapshot(target):
+    try:
+        shutil.rmtree(target)
+    except OSError as error:
+        # A leftover directory makes later captures at this path skip the export.
+        logger.warning("Could not remove failed HF snapshot %s: %s", target, error)
+
+
+class AgreedError(RuntimeError):
+    """A failure every rank observed at the same agreement point."""
+
 
 class OLMoCoreTrainRayActor(TrainRayActor):
     def init(
@@ -72,6 +90,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             raise ValueError("Core backend does not support independent-DP recovery")
         with startup_stage(args, "distributed_init"):
             super()._init_common(args, role, with_ref=with_ref, with_opd_teacher=False)
+            self._export_gloo_group = dist.new_group(backend="gloo", timeout=HF_EXPORT_WRITE_TIMEOUT)
         self._agree(lambda: training_metrics.init_tracking(args))
         self._observed_response_tokens = 0
         torch.manual_seed(args.seed)
@@ -221,7 +240,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
     def _get_parallel_config(self):
         return self.train_parallel_config
 
-    def _agree(self, operation):
+    def _agree(self, operation, *, group=None):
         error = None
         result = None
         try:
@@ -229,9 +248,9 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         except Exception as exc:
             error = f"rank {dist.get_rank()}: {type(exc).__name__}: {exc}"
         errors = [None] * dist.get_world_size()
-        dist.all_gather_object(errors, error, group=distributed_utils.get_gloo_group())
+        dist.all_gather_object(errors, error, group=group if group is not None else distributed_utils.get_gloo_group())
         if any(errors):
-            raise RuntimeError("Core RL validation failed: " + "; ".join(e for e in errors if e))
+            raise AgreedError("Core RL validation failed: " + "; ".join(e for e in errors if e))
         return result
 
     @contextlib.contextmanager
@@ -940,12 +959,21 @@ class OLMoCoreTrainRayActor(TrainRayActor):
 
     def capture_evaluation_snapshot(self, rollout_id, target):
         target = Path(target)
-        # All ranks make the same decision; a failed collective/export propagates.
+        # All ranks make the same decision; a failed collective/export propagates. The
+        # check reads the snapshot filesystem, so it waits on the export group's timeout.
         exists = [target.exists() if dist.get_rank() == 0 else None]
-        dist.broadcast_object_list(exists, src=0)
+        dist.broadcast_object_list(exists, src=0, group=self._export_gloo_group)
         if not exists[0]:
-            self.export_hf(rollout_id, str(target))
             self._blocking_export_since_sync = True
+            try:
+                self.export_hf(rollout_id, str(target))
+            except AgreedError as error:
+                # Every rank raised this at the same point (for example a full or unwritable
+                # disk), so training continues consistently; no committed snapshot exists, so
+                # nothing is evaluated. Collective failures and timeouts still propagate.
+                if dist.get_rank() == 0:
+                    logger.warning("BACKGROUND EVALUATION GAP: snapshot export to %s failed: %s", target, error)
+                return
             if dist.get_rank() == 0:
                 logger.info(
                     "Background evaluation snapshot complete: update=%s path=%s", self.clock.completed_steps, target
@@ -954,26 +982,68 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             logger.warning("BACKGROUND EVALUATION GAP: incomplete snapshot retained at %s", target)
 
     def export_hf(self, rollout_id, path):
-        state = models.export_state(self.train_module, self.hf_config, retain=dist.get_rank() == 0)
+        """Collectively write an HF snapshot.
 
-        def write_snapshot():
-            if dist.get_rank() != 0:
-                return
-            target = Path(path)
-            target.mkdir(parents=True, exist_ok=False)
+        When every rank sees the snapshot directory (a shared filesystem), each rank writes
+        one shard in parallel; otherwise (a path local to rank 0's node) rank 0 writes the
+        whole model as a single shard, as before.
+        """
+        target = Path(path)
+        rank = dist.get_rank()
+        token = [uuid.uuid4().hex if rank == 0 else None]
+        # Every filesystem phase waits on the export group's longer timeout.
+        export_group = self._export_gloo_group
+        self._agree(lambda: self._prepare_hf_snapshot(target, token[0]) if rank == 0 else None, group=export_group)
+        shared = self._snapshot_shared(target, token, group=export_group)
+        if rank == 0 and not shared:
+            logger.warning("HF export: %s is not shared with every rank; rank 0 writes the whole model", target)
+        plan = hf_snapshot.ShardPlan(dist.get_world_size() if shared else 1)
+        try:
+            state = models.export_state(
+                self.train_module, self.hf_config, retain=lambda name, value: plan.assign(name, value) == rank
+            )
+        except BaseException:
+            # The error still propagates (it is not agreed); rank 0 only removes the
+            # directory it created, a local action, so a later export can use the path.
+            if rank == 0:
+                _remove_failed_snapshot(target)
+            raise
+        try:
+            # The slowest shard write bounds this wait.
+            self._agree(lambda: hf_snapshot.write_shard(target, plan, shard=rank, state=state), group=export_group)
+            self._agree(lambda: hf_snapshot.commit(target) if rank == 0 else None, group=export_group)
+        except AgreedError:
+            # Every rank has stopped writing, so rank 0 can remove the directory it created
+            # instead of leaving partial shards to fill the filesystem.
+            if rank == 0:
+                _remove_failed_snapshot(target)
+            raise
+
+    @staticmethod
+    def _snapshot_shared(target, token, *, group):
+        """True only if every rank reads the probe rank 0 just wrote into the new directory.
+
+        A path that merely exists on every node may still be a different directory on each.
+        """
+        dist.broadcast_object_list(token, src=0, group=group)
+        seen = [None] * dist.get_world_size()
+        dist.all_gather_object(seen, hf_snapshot.probe_matches(target, token[0]), group=group)
+        return all(seen)
+
+    def _prepare_hf_snapshot(self, target, token):
+        target.mkdir(parents=True, exist_ok=False)
+        try:
+            hf_snapshot.write_probe(target, token)
             models.save_hf_config(self.hf_config, target)
             load_tokenizer(self.args.hf_checkpoint).save_pretrained(target)
             for name in ("chat_template.jinja", "generation_config.json"):
                 source = Path(self.args.hf_checkpoint) / name
                 if source.is_file():
                     shutil.copyfile(source, target / name)
-            safetensors_torch.save_file(
-                {name: value.detach().cpu().contiguous().clone() for name, value in state.items()},
-                target / "model.safetensors",
-            )
-            (target / HF_EXPORT_COMPLETE_MARKER).touch()
-
-        self._agree(write_snapshot)
+        except Exception:
+            # Remove only the directory created here, so a later export can retry the path.
+            _remove_failed_snapshot(target)
+            raise
 
     def sleep(self, tags=None):
         raise NotImplementedError("Core trainer offload is not qualified; use --no-offload-train")
